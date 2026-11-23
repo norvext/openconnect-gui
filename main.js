@@ -2,12 +2,15 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, shell } = require('elec
 const { spawn, exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const { AnyConnectAttempt, validField } = require('./anyconnect');
 
 let mainWindow;
 let splashWindow;
 let installerWindow;
 let tray;
 let openconnectProcess = null;
+let anyConnectAttempt = null;
+let passwordConnectionStarting = false;
 let connectionStatus = 'disconnected';
 const PROFILES_FILE = path.join(app.getPath('userData'), 'profiles.json');
 let systemChecksComplete = false;
@@ -256,19 +259,21 @@ function createInstallerWindow() {
 // This function is no longer needed - checks are done in splash screen
 
 // Helper function to check OpenConnect
+function openConnectLocations(preferNativeArchitecture) {
+  const homebrewPaths = ['/usr/local/bin/openconnect', '/opt/homebrew/bin/openconnect'];
+  if (preferNativeArchitecture && process.arch === 'arm64') homebrewPaths.reverse();
+  return [
+    ...homebrewPaths,
+    path.join(process.env.HOME, '.local/openconnect/bin/openconnect'),
+    path.join(__dirname, 'bin', 'openconnect'),
+    path.join(process.resourcesPath, 'bin', 'openconnect'),
+  ];
+}
+
 function checkOpenConnect() {
   return new Promise((resolve) => {
-    // Check for OpenConnect in multiple locations
-    const locations = [
-      '/usr/local/bin/openconnect',           // Homebrew (Intel Mac)
-      '/opt/homebrew/bin/openconnect',        // Homebrew (Apple Silicon)
-      path.join(process.env.HOME, '.local/openconnect/bin/openconnect'), // Standalone install
-      path.join(__dirname, 'bin', 'openconnect'), // Bundled with app (dev)
-      path.join(process.resourcesPath, 'bin', 'openconnect'), // Bundled with app (production)
-    ];
-
     // Check each location
-    for (const location of locations) {
+    for (const location of openConnectLocations(false)) {
       if (fs.existsSync(location)) {
         resolve({ installed: true, path: location });
         return;
@@ -277,9 +282,12 @@ function checkOpenConnect() {
 
     // Fallback to 'which' command
     const checkProcess = spawn('which', ['openconnect']);
+    let executable = '';
+    checkProcess.stdout.on('data', data => { executable += data.toString(); });
+    checkProcess.on('error', () => resolve({ installed: false, path: null }));
     checkProcess.on('close', (code) => {
-      if (code === 0) {
-        resolve({ installed: true, path: 'openconnect' });
+      if (code === 0 && path.isAbsolute(executable.trim())) {
+        resolve({ installed: true, path: executable.trim() });
       } else {
         resolve({ installed: false });
       }
@@ -354,6 +362,7 @@ function getVpncScriptPath() {
     '/opt/homebrew/opt/vpnc-scripts/etc/vpnc/vpnc-script', // Homebrew alternate
     '/usr/local/opt/vpnc-scripts/etc/vpnc/vpnc-script',    // Homebrew alternate
     path.join(process.env.HOME, '.local/openconnect/etc/vpnc/vpnc-script'), // Standalone
+    path.join(process.env.HOME, '.local/openconnect/bin/vpnc-script'),
   ];
 
   // Check each location
@@ -421,13 +430,79 @@ function updateTrayMenu() {
   tray.setToolTip(`OpenConnect VPN - ${connectionStatus}`);
 }
 
-// Handle VPN connection
-ipcMain.handle('connect-vpn', async (event, config) => {
-  if (openconnectProcess) {
-    return { success: false, error: 'Already connected or connecting' };
+function startAnyConnect(event, config) {
+  if (event.sender !== mainWindow?.webContents) return { success: false, error: 'Request denied.' };
+  const { server, username, password, code, authgroup = '', serverCert = '' } = config;
+  if (![server, username, password, code, authgroup, serverCert].every(validField) ||
+      !username.trim() || !password || !code.trim()) {
+    return { success: false, error: 'Enter the server, username, password, and 2FA code.' };
+  }
+  let url;
+  try {
+    url = new URL(server.includes('://') ? server : `https://${server}`);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error();
+  } catch {
+    return { success: false, error: 'Enter a valid HTTPS VPN gateway address.' };
   }
 
+  const sender = event.sender;
+  const attempt = new AnyConnectAttempt(payload => {
+    if (!sender.isDestroyed() && anyConnectAttempt === attempt) sender.send('vpn-authentication', payload);
+  });
+  const cancel = () => attempt.cancel();
+  anyConnectAttempt = attempt;
+  sender.once('destroyed', cancel);
+  updateStatus('connecting');
+  const helper = app.isPackaged
+    ? path.join(process.resourcesPath, 'anyconnect-auth')
+    : path.join(__dirname, 'dist', 'native', process.arch, 'anyconnect-auth');
+  const settings = { server: url.href, username: username.trim(), password, code, authgroup, serverCert };
 
+  void (async () => {
+    try {
+      const executable = await getOpenConnectPath();
+      if (!attempt.signal.aborted) {
+        settings.executables = [...new Set([...openConnectLocations(true).filter(file => fs.existsSync(file)), executable])];
+        await attempt.run(helper, settings, promptForSudoPassword, getVpncScriptPath(), () => {
+          updateStatus('connected');
+          sendLog('Connection established successfully!', 'info');
+        });
+      }
+    } catch (error) {
+      if (!attempt.signal.aborted && !sender.isDestroyed()) {
+        sender.send('connection-error', error.message);
+      }
+    } finally {
+      settings.code = '';
+      settings.password = '';
+      sender.removeListener('destroyed', cancel);
+      anyConnectAttempt = null;
+      updateStatus('disconnected');
+    }
+  })();
+  return { success: true };
+}
+
+ipcMain.handle('respond-vpn-authentication', (event, response) => {
+  if (event.sender !== mainWindow?.webContents || !anyConnectAttempt || !response) {
+    return { success: false, error: 'This authentication request has ended.' };
+  }
+  return anyConnectAttempt.respond(response);
+});
+
+// Handle VPN connection
+ipcMain.handle('connect-vpn', async (event, config) => {
+  if (openconnectProcess || anyConnectAttempt || passwordConnectionStarting) {
+    return { success: false, error: 'Already connected or connecting' };
+  }
+  if (config.authenticationMethod === '2fa') {
+    if ((config.protocol || 'anyconnect') !== 'anyconnect') {
+      return { success: false, error: 'Manual 2FA is available for Cisco AnyConnect.' };
+    }
+    return startAnyConnect(event, config);
+  }
+
+  passwordConnectionStarting = true;
   try {
     updateStatus('connecting');
 
@@ -613,6 +688,8 @@ ipcMain.handle('connect-vpn', async (event, config) => {
   } catch (error) {
     updateStatus('disconnected');
     return { success: false, error: error.message };
+  } finally {
+    passwordConnectionStarting = false;
   }
 });
 
@@ -622,6 +699,10 @@ ipcMain.handle('disconnect-vpn', async () => {
 });
 
 function disconnectVPN() {
+  if (anyConnectAttempt) {
+    anyConnectAttempt.cancel();
+    return { success: true };
+  }
   if (openconnectProcess) {
     sendLog('Disconnecting...');
 
@@ -636,8 +717,9 @@ function disconnectVPN() {
     openconnectProcess.kill('SIGINT');
 
     // Give it 5 seconds to shut down gracefully, then force kill
+    const processToStop = openconnectProcess;
     setTimeout(() => {
-      if (openconnectProcess) {
+      if (openconnectProcess === processToStop) {
         sendLog('Force killing OpenConnect process...');
         openconnectProcess.kill('SIGKILL');
         openconnectProcess = null;
@@ -1115,7 +1197,8 @@ function sendLog(message, type = 'info') {
   }
 }
 
-async function promptForSudoPassword() {
+async function promptForSudoPassword(signal) {
+  if (signal?.aborted) return null;
   return new Promise((resolve) => {
     // Create a simple dialog to get sudo password
     sendLog('[DEBUG] Creating sudo password prompt window...', 'info');
@@ -1143,13 +1226,19 @@ async function promptForSudoPassword() {
       promptWindow.loadFile(path.join(__dirname, 'dist', 'pages', 'password-prompt.html'));
     }
 
-    ipcMain.once('sudo-password-entered', (event, password) => {
+    const abort = () => promptWindow.close();
+    const entered = (event, password) => {
+      if (event.sender !== promptWindow.webContents) return;
       sendLog('[DEBUG] Sudo password entered by user', 'info');
-      promptWindow.close();
       resolve(password);
-    });
+      promptWindow.close();
+    };
+    ipcMain.on('sudo-password-entered', entered);
+    signal?.addEventListener('abort', abort, { once: true });
 
     promptWindow.on('closed', () => {
+      ipcMain.removeListener('sudo-password-entered', entered);
+      signal?.removeEventListener('abort', abort);
       sendLog('[DEBUG] Sudo password prompt window closed', 'info');
       // If window was closed without entering password, resolve with null
       resolve(null);
@@ -1192,6 +1281,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   app.isQuitting = true;
+  anyConnectAttempt?.cancel();
   if (openconnectProcess) {
     openconnectProcess.kill('SIGTERM');
   }

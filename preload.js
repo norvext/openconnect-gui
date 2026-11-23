@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // VPN connection methods
   connectVPN: (config) => ipcRenderer.invoke('connect-vpn', config),
   disconnectVPN: () => ipcRenderer.invoke('disconnect-vpn'),
+  respondVpnAuthentication: (reply) => ipcRenderer.invoke('respond-vpn-authentication', reply),
   getStatus: () => ipcRenderer.invoke('get-status'),
   checkOpenConnect: () => ipcRenderer.invoke('check-openconnect'),
 
@@ -32,5 +33,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   onConnectionError: (callback) => {
     ipcRenderer.on('connection-error', (event, error) => callback(error));
+  },
+  onVpnAuthentication: (callback) => {
+    const listener = (_event, request) => callback(request);
+    ipcRenderer.on('vpn-authentication', listener);
+    return () => {
+      ipcRenderer.removeListener('vpn-authentication', listener);
+    };
   }
 });

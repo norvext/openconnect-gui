@@ -12,6 +12,7 @@ Issues labelled [`good first issue`](https://github.com/jadedm/openconnect-gui/i
 ## Set up
 
 You need macOS, Node.js 22 (the exact version is in `.nvmrc`), npm, and OpenConnect (`brew install openconnect`). `expect` ships with macOS.
+Building the AnyConnect 2FA helper also requires Xcode Command Line Tools and the OpenConnect header. For a custom OpenConnect installation, set `OPENCONNECT_INCLUDE_DIR` to the directory containing `openconnect.h`.
 
 ```bash
 git clone https://github.com/jadedm/openconnect-gui.git
@@ -45,9 +46,11 @@ Some behaviour differs between `npm start` and the packaged app, because package
 
 `main.js` builds the `openconnect` arguments from the form and asks for the sudo password in its own window (`pages/password-prompt.html`). It then runs `vpn-connect.exp`, an `expect` script that starts `sudo -S openconnect` in a pseudo-terminal and answers the sudo, username and password prompts in order.
 
+For an AnyConnect `2FA` profile, the app collects the code before contacting the gateway. An unprivileged helper uses the installed OpenConnect library to handle sign-in. The main process hands the authenticated session to OpenConnect over stdin when starting the tunnel.
+
 The status badge turns Connected when OpenConnect's own output says `CONNECTED`, `Established` or `Configured as`. The script also prints `[EXPECT]` and `[EXPECT ERROR]` lines; they reach the Logs tab, but `main.js` looks for the error lines on the wrong stream, so the alert after a failure depends only on the exit code ([#9](https://github.com/jadedm/openconnect-gui/issues/9)).
 
-Disconnect closes the script's input, sends `SIGINT`, and force-kills it after five seconds.
+For password sign-in, Disconnect closes the Expect script's input, sends `SIGINT`, and force-kills it after five seconds. For AnyConnect `2FA`, Disconnect closes the control pipe to the privileged tunnel process, which stops OpenConnect.
 
 ## Branches
 

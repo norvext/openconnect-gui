@@ -15,9 +15,10 @@ Running OpenConnect processes, with a Kill button that asks for your sudo passwo
 ## What it does
 
 - Connects with a username and password over seven protocols: AnyConnect (Cisco), Juniper Network Connect, GlobalProtect (Palo Alto), Pulse Connect Secure, F5 Big-IP, Fortinet and Array Networks.
+- Supports manually entered 2FA codes for Cisco AnyConnect.
 - Saves connection profiles and fills the form from them.
 - Shows your public IP before and after connecting (looked up from ipify.org).
-- Streams OpenConnect output to a Logs tab, with the last 10 entries on the Connection tab.
+- Shows connection events and streams OpenConnect output for password-only connections. The Connection tab shows the last 10 log entries.
 - Flags network routes left over from a previous network, a common cause of failed connections after switching networks, and deletes them.
 - Lists OpenConnect processes, including ones started from a terminal or another tool, and kills them.
 - Checks for OpenConnect and `expect` at startup, and warns if your account is not an administrator.
@@ -55,9 +56,10 @@ The window has four tabs: Connection, Logs, Diagnostics and Processes.
    - Server URL, for example `https://vpn.example.com:443`
    - Username and password
    - Protocol (defaults to AnyConnect)
+   - Authentication Method for AnyConnect. Select `2FA` if your gateway requires a manually entered code.
    - Group or authgroup, if your server uses one
-   - Server certificate, if you need to pin it, for example `pin-sha256:...`. It is passed to `openconnect --servercert`.
-2. Click Connect. The app opens its own window asking for your macOS password, which it needs to run OpenConnect with `sudo`.
+   - Server certificate, if you need to pin the gateway, for example `pin-sha256:...`.
+2. Click Connect. With `2FA`, enter your code in the first dialog and follow any verification instructions from the gateway. The app asks for your macOS password when it is ready to start the tunnel with `sudo`.
 3. The status badge moves from Disconnected to Connecting to Connected, and the IP in the header updates.
 
 ### Profiles
@@ -118,7 +120,7 @@ The app has open security issues, including one that shows your passwords in the
 
 - macOS only. The connection flow depends on `expect` and `sudo`.
 - The published build is unsigned, so the first launch needs the step above.
-- Username and password only. No 2FA prompts yet ([#5](https://github.com/jadedm/openconnect-gui/issues/5)) and no [certificate login](https://github.com/jadedm/openconnect-gui/discussions/15).
+- Manual 2FA is available for AnyConnect. Browser sign-in, push approval, and [certificate login](https://github.com/jadedm/openconnect-gui/discussions/15) are outside the supported sign-in flows.
 - Reconnect is limited to what OpenConnect does itself: it retries a dropped connection for 60 seconds. After that you reconnect by hand ([idea](https://github.com/jadedm/openconnect-gui/discussions/17)).
 - [One connection at a time](https://github.com/jadedm/openconnect-gui/discussions/26).
 - The menu bar icon [cannot connect or disconnect](https://github.com/jadedm/openconnect-gui/discussions/25).

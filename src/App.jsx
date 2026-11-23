@@ -6,7 +6,10 @@ import ProcessMonitor from './components/ProcessMonitor';
 import BasicLogs from './components/BasicLogs';
 import Navigation from './components/Navigation';
 import Alert from './components/Alert';
+import VpnAuthenticationDialog from './components/VpnAuthenticationDialog';
 import { Badge } from './components/ui/badge';
+
+const initialCodeRequest = { kind: 'initial' };
 
 function App() {
   const [profiles, setProfiles] = useState([]);
@@ -19,6 +22,10 @@ function App() {
   const [currentView, setCurrentView] = useState('connection');
   const [problematicRoutesCount, setProblematicRoutesCount] = useState(0);
   const [runningProcessesCount, setRunningProcessesCount] = useState(0);
+  const [initialAuthConfig, setInitialAuthConfig] = useState(null);
+  const [vpnAuthentication, setVpnAuthentication] = useState(null);
+  const [connectionStarting, setConnectionStarting] = useState(false);
+  const [twoFactorAttempt, setTwoFactorAttempt] = useState(false);
 
   useEffect(() => {
     // Initialize the app
@@ -45,6 +52,10 @@ function App() {
     // Setup IPC listeners
     window.electronAPI.onStatusChanged((status) => {
       setCurrentStatus(status);
+      if (status === 'connected' || status === 'disconnected') {
+        setTwoFactorAttempt(false);
+        setVpnAuthentication(null);
+      }
     });
 
     window.electronAPI.onLogMessage((log) => {
@@ -55,6 +66,8 @@ function App() {
       showAlert(error, 'error');
       addLog(`Error: ${error}`, 'error');
     });
+
+    return window.electronAPI.onVpnAuthentication(setVpnAuthentication);
   }, []);
 
   const loadProfiles = async () => {
@@ -97,6 +110,61 @@ function App() {
 
   const hideAlert = () => {
     setAlert((prev) => ({ ...prev, show: false }));
+  };
+
+  const startConnection = (config) => {
+    const reportFailure = (message) => {
+      setTwoFactorAttempt(false);
+      showAlert(message, 'error');
+      addLog(message, 'error');
+    };
+
+    setConnectionStarting(true);
+    setTwoFactorAttempt(config.authenticationMethod === '2fa');
+    addLog('Attempting to connect...', 'info');
+    window.electronAPI.connectVPN(config)
+      .then((result) => {
+        if (result.success) {
+          addLog('Connection initiated...', 'info');
+        } else {
+          reportFailure(`Connection failed: ${result.error}`);
+        }
+      })
+      .catch(() => reportFailure('Could not start the VPN connection.'))
+      .finally(() => setConnectionStarting(false));
+  };
+
+  const handleConnect = (config) => {
+    if (config.authenticationMethod === '2fa') {
+      setInitialAuthConfig(config);
+    } else {
+      startConnection(config);
+    }
+  };
+
+  const replyToInitialRequest = (action, value) => {
+    setInitialAuthConfig(null);
+    if (action === 'code') {
+      startConnection({ ...initialAuthConfig, code: value });
+    }
+    return { success: true };
+  };
+
+  const replyToVpnAuthentication = (action, value) => {
+    const { attemptId, requestId } = vpnAuthentication;
+    return window.electronAPI.respondVpnAuthentication({ attemptId, requestId, action, value });
+  };
+
+  const handleDisconnect = async () => {
+    addLog(twoFactorAttempt ? 'Canceling sign-in...' : 'Disconnecting...', 'info');
+    try {
+      const result = await window.electronAPI.disconnectVPN();
+      if (!result.success) {
+        showAlert(`${twoFactorAttempt ? 'Cancellation' : 'Disconnect'} failed: ${result.error}`, 'error');
+      }
+    } catch {
+      showAlert('Could not stop the VPN connection.', 'error');
+    }
   };
 
   const fetchIpAddress = async () => {
@@ -170,8 +238,11 @@ function App() {
                 showAlert={showAlert}
                 addLog={addLog}
                 saveProfiles={saveProfiles}
-                loadProfiles={loadProfiles}
                 onServerChange={setCurrentServerUrl}
+                onConnect={handleConnect}
+                onDisconnect={handleDisconnect}
+                connectionStarting={connectionStarting}
+                twoFactorAttempt={twoFactorAttempt}
               />
               <BasicLogs
                 logs={logs}
@@ -208,6 +279,17 @@ function App() {
 
       {/* Alert Box */}
       <Alert alert={alert} hideAlert={hideAlert} />
+
+      {initialAuthConfig && (
+        <VpnAuthenticationDialog request={initialCodeRequest} onReply={replyToInitialRequest} />
+      )}
+      {vpnAuthentication && (
+        <VpnAuthenticationDialog
+          key={`${vpnAuthentication.attemptId}:${vpnAuthentication.requestId}`}
+          request={vpnAuthentication}
+          onReply={replyToVpnAuthentication}
+        />
+      )}
 
       {/* Footer */}
       <footer className="flex-shrink-0 px-6 py-2 border-t bg-muted/30">

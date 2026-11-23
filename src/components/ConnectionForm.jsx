@@ -6,6 +6,17 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 import { Trash2, Settings } from 'lucide-react';
 
+const emptyProfile = {
+  profileName: '',
+  serverUrl: '',
+  username: '',
+  password: '',
+  authgroup: '',
+  protocol: 'anyconnect',
+  authenticationMethod: 'password',
+  serverCert: ''
+};
+
 function ConnectionForm({
   profiles,
   setProfiles,
@@ -14,18 +25,13 @@ function ConnectionForm({
   showAlert,
   addLog,
   saveProfiles,
-  loadProfiles,
-  onServerChange
+  onServerChange,
+  onConnect,
+  onDisconnect,
+  connectionStarting,
+  twoFactorAttempt
 }) {
-  const [formData, setFormData] = useState({
-    profileName: '',
-    serverUrl: '',
-    username: '',
-    password: '',
-    authgroup: '',
-    protocol: 'anyconnect',
-    serverCert: ''
-  });
+  const [formData, setFormData] = useState(emptyProfile);
   const [selectedProfile, setSelectedProfile] = useState('__new__');
 
   const handleInputChange = (e) => {
@@ -43,15 +49,7 @@ function ConnectionForm({
 
     if (!profileName || profileName === '__new__') {
       // Clear form
-      setFormData({
-        profileName: '',
-        serverUrl: '',
-        username: '',
-        password: '',
-        authgroup: '',
-        protocol: 'anyconnect',
-        serverCert: ''
-      });
+      setFormData(emptyProfile);
       setSelectedProfile('__new__');
       if (onServerChange) {
         onServerChange('');
@@ -68,6 +66,7 @@ function ConnectionForm({
         password: profile.password,
         authgroup: profile.authgroup || '',
         protocol: profile.protocol || 'anyconnect',
+        authenticationMethod: profile.authenticationMethod === '2fa' ? '2fa' : 'password',
         serverCert: profile.serverCert || ''
       });
       if (onServerChange) {
@@ -76,40 +75,24 @@ function ConnectionForm({
     }
   };
 
-  const handleConnect = async () => {
+  const anyConnect = formData.protocol === 'anyconnect';
+  const authenticationMethod = anyConnect ? formData.authenticationMethod : undefined;
+
+  const handleConnect = () => {
     if (!formData.serverUrl || !formData.username || !formData.password) {
       showAlert('Please fill in all required fields', 'error');
       return;
     }
 
-    addLog('Attempting to connect...', 'info');
-
-    const config = {
+    onConnect({
       server: formData.serverUrl.trim(),
       username: formData.username.trim(),
-      password: formData.password.trim(),
+      password: authenticationMethod === '2fa' ? formData.password : formData.password.trim(),
       authgroup: formData.authgroup?.trim() || undefined,
       protocol: formData.protocol || 'anyconnect',
+      authenticationMethod,
       serverCert: formData.serverCert?.trim() || undefined
-    };
-
-    const result = await window.electronAPI.connectVPN(config);
-
-    if (!result.success) {
-      showAlert(`Connection failed: ${result.error}`, 'error');
-      addLog(`Connection failed: ${result.error}`, 'error');
-    } else {
-      addLog('Connection initiated...', 'info');
-    }
-  };
-
-  const handleDisconnect = async () => {
-    addLog('Disconnecting...', 'info');
-    const result = await window.electronAPI.disconnectVPN();
-
-    if (!result.success) {
-      showAlert(`Disconnect failed: ${result.error}`, 'error');
-    }
+    });
   };
 
   const handleSaveProfile = async () => {
@@ -130,6 +113,7 @@ function ConnectionForm({
       password: formData.password,
       authgroup: formData.authgroup || '',
       protocol: formData.protocol || 'anyconnect',
+      authenticationMethod,
       serverCert: formData.serverCert || ''
     };
 
@@ -162,24 +146,15 @@ function ConnectionForm({
 
       // Clear form and selection
       setSelectedProfile('__new__');
-      setFormData({
-        profileName: '',
-        serverUrl: '',
-        username: '',
-        password: '',
-        authgroup: '',
-        protocol: 'anyconnect',
-        serverCert: ''
-      });
+      setFormData(emptyProfile);
 
       showAlert(`Profile "${selectedProfile}" deleted`, 'success');
       addLog(`Profile "${selectedProfile}" deleted`, 'info');
     }
   };
 
-  const isConnecting = currentStatus === 'connecting';
-  const isConnected = currentStatus === 'connected';
   const isDisconnected = currentStatus === 'disconnected';
+  const canCancel = twoFactorAttempt && currentStatus === 'connecting';
 
   return (
     <Card>
@@ -304,6 +279,24 @@ function ConnectionForm({
             <p className="text-xs text-muted-foreground">Select the VPN protocol your server uses</p>
           </div>
 
+          {anyConnect && (
+            <div className="space-y-2">
+              <Label htmlFor="authenticationMethod">Authentication Method</Label>
+              <Select
+                value={formData.authenticationMethod}
+                onValueChange={(value) => setFormData(prev => ({ ...prev, authenticationMethod: value }))}
+              >
+                <SelectTrigger id="authenticationMethod">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="password">Password</SelectItem>
+                  <SelectItem value="2fa">2FA</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
           <div className="space-y-2">
             <Label htmlFor="serverCert">Server Certificate (optional)</Label>
             <Input
@@ -320,7 +313,7 @@ function ConnectionForm({
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"
-              disabled={!openConnectInstalled || !isDisconnected}
+              disabled={!openConnectInstalled || !isDisconnected || connectionStarting}
               onClick={handleConnect}
             >
               Connect
@@ -329,9 +322,9 @@ function ConnectionForm({
               type="button"
               variant="destructive"
               disabled={isDisconnected}
-              onClick={handleDisconnect}
+              onClick={onDisconnect}
             >
-              Disconnect
+              {canCancel ? 'Cancel' : 'Disconnect'}
             </Button>
             <Button
               type="button"

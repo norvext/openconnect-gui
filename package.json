@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "preelectron:dev": "node native/build.js",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173/pages/index.html && electron .\"",
     "electron:build": "vite build && electron-builder",
     "start": "npm run electron:dev",
@@ -49,8 +50,10 @@
   "build": {
     "appId": "com.openconnect.gui",
     "productName": "OpenConnect VPN",
+    "beforePack": "./native/build.js",
     "files": [
       "main.js",
+      "anyconnect.js",
       "preload.js",
       "dist/pages/**/*",
       "dist/assets/**/*",
@@ -77,7 +80,13 @@
     "mac": {
       "category": "public.app-category.utilities",
       "target": "dmg",
-      "icon": "build/icon.icns"
+      "icon": "build/icon.icns",
+      "extraResources": [
+        {
+          "from": "dist/native/${arch}/anyconnect-auth",
+          "to": "anyconnect-auth"
+        }
+      ]
     }
   }
 }
