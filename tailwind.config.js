@@ -10,44 +10,23 @@ export default {
   theme: {
     extend: {
       colors: {
-        border: "hsl(0 0% 89.8%)",
-        input: "hsl(0 0% 89.8%)",
-        ring: "hsl(0 0% 3.9%)",
-        background: "hsl(0 0% 100%)",
-        foreground: "hsl(0 0% 3.9%)",
-        primary: {
-          DEFAULT: "hsl(0 0% 9%)",
-          foreground: "hsl(0 0% 98%)",
-        },
-        secondary: {
-          DEFAULT: "hsl(0 0% 96.1%)",
-          foreground: "hsl(0 0% 9%)",
-        },
-        destructive: {
-          DEFAULT: "hsl(0 0% 14.9%)",
-          foreground: "hsl(0 0% 98%)",
-        },
-        muted: {
-          DEFAULT: "hsl(0 0% 96.1%)",
-          foreground: "hsl(0 0% 45.1%)",
-        },
-        accent: {
-          DEFAULT: "hsl(0 0% 96.1%)",
-          foreground: "hsl(0 0% 9%)",
-        },
-        popover: {
-          DEFAULT: "hsl(0 0% 100%)",
-          foreground: "hsl(0 0% 3.9%)",
-        },
-        card: {
-          DEFAULT: "hsl(0 0% 100%)",
-          foreground: "hsl(0 0% 3.9%)",
-        },
+        border: "#dfe5ef",
+        input: "#d2dbe8",
+        ring: "#3971ef",
+        background: "#ffffff",
+        foreground: "#17243f",
+        primary: { DEFAULT: "#255de4", foreground: "#ffffff" },
+        secondary: { DEFAULT: "#eef2f9", foreground: "#334561" },
+        destructive: { DEFAULT: "#c73140", foreground: "#ffffff" },
+        muted: { DEFAULT: "#f4f7fc", foreground: "#60708a" },
+        accent: { DEFAULT: "#ebf2ff", foreground: "#1b52ce" },
+        popover: { DEFAULT: "#ffffff", foreground: "#17243f" },
+        card: { DEFAULT: "#ffffff", foreground: "#17243f" },
       },
       borderRadius: {
-        lg: "0.5rem",
-        md: "calc(0.5rem - 2px)",
-        sm: "calc(0.5rem - 4px)",
+        lg: "0.875rem",
+        md: "0.5rem",
+        sm: "0.375rem",
       },
       keyframes: {
         "accordion-down": {

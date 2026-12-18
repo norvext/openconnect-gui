@@ -1,230 +1,82 @@
 import { useState } from 'react';
+import { Copy, Download, RefreshCw, Terminal } from 'lucide-react';
 import { Button } from './components/ui/button';
-import { Card, CardContent } from './components/ui/card';
-import { Separator } from './components/ui/separator';
-import { Copy, Terminal } from 'lucide-react';
+import { Card } from './components/ui/card';
 
-function Installer() {
-  const [status, setStatus] = useState({ show: false, message: '', type: 'info' });
-  const [installBtnText, setInstallBtnText] = useState('Install OpenConnect Automatically');
-  const [installBtnDisabled, setInstallBtnDisabled] = useState(false);
+const { ipcRenderer } = window.require('electron');
+const commands = [
+  ['If you need Homebrew, install it first', '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'],
+  ['Install OpenConnect with Homebrew', 'brew install openconnect']
+];
 
-  const { ipcRenderer } = window.require('electron');
+export default function Installer() {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
 
-  const copyCode = (text, button) => {
-    navigator.clipboard.writeText(text).then(() => {
-      const originalText = button.textContent;
-      button.textContent = 'Copied!';
-      setTimeout(() => {
-        button.textContent = originalText;
-      }, 2000);
-    });
-  };
-
-  const installOpenConnect = async () => {
-    setInstallBtnDisabled(true);
-    setInstallBtnText('Installing...');
-    setStatus({ show: true, message: 'Installing OpenConnect via Homebrew. This may take a few minutes...', type: 'info' });
-
+  const copyCode = async command => {
     try {
-      const result = await ipcRenderer.invoke('install-openconnect');
-
-      if (result.success) {
-        setStatus({
-          show: true,
-          message: '✅ OpenConnect installed successfully! You can now close this window and use the application.',
-          type: 'success'
-        });
-        setInstallBtnText('Installed Successfully');
-        setTimeout(() => {
-          ipcRenderer.send('openconnect-installed');
-        }, 2000);
-      } else {
-        setStatus({
-          show: true,
-          message: `❌ Installation failed: ${result.error}. Please try installing manually using Terminal.`,
-          type: 'error'
-        });
-        setInstallBtnDisabled(false);
-        setInstallBtnText('Try Again');
-      }
-    } catch (error) {
-      setStatus({
-        show: true,
-        message: `❌ Error: ${error.message}. Please try installing manually using Terminal.`,
-        type: 'error'
-      });
-      setInstallBtnDisabled(false);
-      setInstallBtnText('Try Again');
+      await navigator.clipboard.writeText(command);
+      setError('');
+      setMessage('Command copied. Paste it into Terminal and press Return.');
+    } catch {
+      setError('Could not copy the command. Select the text and copy it manually.');
     }
   };
 
-  const openTerminal = () => {
-    ipcRenderer.send('open-terminal');
-  };
-
-  const checkAgain = async () => {
-    setStatus({ show: true, message: 'Checking for OpenConnect...', type: 'info' });
-
-    const result = await ipcRenderer.invoke('check-openconnect');
-
-    if (result.installed) {
-      setStatus({
-        show: true,
-        message: '✅ OpenConnect is now installed! Closing this window...',
-        type: 'success'
-      });
-      setTimeout(() => {
-        ipcRenderer.send('openconnect-installed');
-      }, 1500);
-    } else {
-      setStatus({
-        show: true,
-        message: '❌ OpenConnect is not installed yet. Please install it using one of the methods above.',
-        type: 'error'
-      });
+  const run = async action => {
+    setBusy(true);
+    setError('');
+    setMessage(action === 'check-openconnect' ? 'Checking for OpenConnect…' : 'Opening Terminal…');
+    try {
+      const result = await ipcRenderer.invoke(action);
+      if (action === 'check-openconnect') {
+        if (result.installed) ipcRenderer.send('openconnect-installed');
+        else setError('OpenConnect was not found. Wait for the installation to finish, then check again.');
+      } else if (result.success) {
+        setMessage('Follow the instructions in Terminal. When the installation finishes, click Check again.');
+      } else {
+        setError(result.error || 'Could not start the installer. Use the manual steps below.');
+      }
+    } catch {
+      setError('Could not complete the request. Please try again.');
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-background p-6">
-      <div className="mx-auto max-w-3xl space-y-6">
-        <div className="space-y-2 text-center">
-          <h1 className="text-4xl font-bold">OpenConnect Required</h1>
-          <p className="text-muted-foreground">
-            This application requires OpenConnect to be installed on your system.
-          </p>
-        </div>
-
-        <Card>
-          <CardContent className="pt-6">
-            <div className="space-y-2">
-              <div className="font-semibold">⚠️ Important</div>
-              <p className="text-sm text-muted-foreground">
-                OpenConnect is a command-line VPN client that must be installed separately. This is
-                required because VPN connections need low-level network access.
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-
-        <div className="space-y-6">
-          <Card>
-            <CardContent className="pt-6">
-              <div className="flex gap-4">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-foreground font-bold">
-                  1
-                </div>
-                <div className="flex-1 space-y-3">
-                  <h3 className="text-lg font-semibold">Install Homebrew (if not already installed)</h3>
-                  <p className="text-sm text-muted-foreground">
-                    Homebrew is a package manager for macOS. Run this command in Terminal:
-                  </p>
-                  <div className="relative rounded-md border bg-muted p-3 font-mono text-sm">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="absolute right-2 top-2"
-                      onClick={(e) =>
-                        copyCode(
-                          '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
-                          e.target
-                        )
-                      }
-                    >
-                      <Copy className="mr-2 h-3 w-3" />
-                      Copy
-                    </Button>
-                    <code className="pr-20">
-                      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-                    </code>
-                  </div>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardContent className="pt-6">
-              <div className="flex gap-4">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-foreground font-bold">
-                  2
-                </div>
-                <div className="flex-1 space-y-3">
-                  <h3 className="text-lg font-semibold">Install OpenConnect</h3>
-                  <p className="text-sm text-muted-foreground">
-                    Once Homebrew is installed, run this command:
-                  </p>
-                  <div className="relative rounded-md border bg-muted p-3 font-mono text-sm">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="absolute right-2 top-2"
-                      onClick={(e) => copyCode('brew install openconnect', e.target)}
-                    >
-                      <Copy className="mr-2 h-3 w-3" />
-                      Copy
-                    </Button>
-                    <code>brew install openconnect</code>
-                  </div>
-                  <p className="text-sm text-muted-foreground">
-                    Or click the button below to run the installer automatically:
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardContent className="pt-6">
-              <div className="flex gap-4">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-foreground font-bold">
-                  3
-                </div>
-                <div className="flex-1 space-y-3">
-                  <h3 className="text-lg font-semibold">Restart the Application</h3>
-                  <p className="text-sm text-muted-foreground">
-                    After installation is complete, close and restart this application.
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
-
-        <Separator />
-
-        <div className="flex flex-wrap gap-3">
-          <Button disabled={installBtnDisabled} onClick={installOpenConnect} size="lg">
-            {installBtnText}
-          </Button>
-          <Button variant="outline" onClick={openTerminal}>
-            <Terminal className="mr-2 h-4 w-4" />
-            Open Terminal
-          </Button>
-          <Button variant="outline" onClick={checkAgain}>
-            Check Again
-          </Button>
-        </div>
-
-        {status.show && (
-          <Card
-            className={
-              status.type === 'error'
-                ? 'border-destructive bg-destructive/10'
-                : status.type === 'success'
-                ? 'border-foreground bg-foreground/10'
-                : ''
-            }
-          >
-            <CardContent className="pt-6">
-              <p className="text-sm">{status.message}</p>
-            </CardContent>
-          </Card>
-        )}
+    <main className="min-h-screen bg-muted px-8 pb-6">
+      <h1 className="drag-region pb-2 pt-12 text-2xl font-bold tracking-tight">Install OpenConnect</h1>
+      <p className="text-sm text-muted-foreground">
+        The VPN client requires OpenConnect on this Mac. The installer runs in Terminal and uses Homebrew.
+      </p>
+      <div className="my-5 flex gap-3">
+        <Button disabled={busy} onClick={() => run('install-openconnect')}><Download size={16} />Start installer</Button>
+        <Button variant="outline" disabled={busy} onClick={() => run('check-openconnect')}>
+          <RefreshCw size={16} />Check again
+        </Button>
       </div>
-    </div>
+      <p className={`mb-5 text-sm [overflow-wrap:anywhere] ${error ? 'text-destructive' : 'text-muted-foreground'}`} role={error ? 'alert' : 'status'}>
+        {error || message || 'When the installation finishes, click Check again to continue.'}
+      </p>
+      <Card className="space-y-5 p-5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-semibold">Manual installation</h2>
+          <Button size="sm" variant="outline" onClick={() => ipcRenderer.send('open-terminal')}>
+            <Terminal size={16} />Open Terminal
+          </Button>
+        </div>
+        {commands.map(([label, command]) => (
+          <div key={label} className="space-y-2">
+            <p className="text-sm font-medium">{label}</p>
+            <div className="flex items-center gap-3 rounded-md bg-muted p-3">
+              <code className="min-w-0 flex-1 break-all text-xs leading-5">{command}</code>
+              <Button variant="outline" size="sm" onClick={() => copyCode(command)}><Copy size={14} />Copy</Button>
+            </div>
+          </div>
+        ))}
+      </Card>
+    </main>
   );
 }
-
-export default Installer;

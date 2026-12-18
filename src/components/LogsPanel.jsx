@@ -1,9 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { Button } from './ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
-import { Info, ScrollText } from 'lucide-react';
+import { ScrollText } from 'lucide-react';
 
-function LogsPanel({ logs, clearLogs }) {
+function LogsPanel({ logs, clearLogs, showAlert }) {
   const logsContainerRef = useRef(null);
 
   // Auto-scroll to bottom when new logs are added
@@ -16,10 +16,9 @@ function LogsPanel({ logs, clearLogs }) {
   const copyLogs = () => {
     const logsText = logs.map(log => `[${log.timestamp}] ${log.message}`).join('\n');
     navigator.clipboard.writeText(logsText).then(() => {
-      // Optional: show a brief success message
-      console.log('Logs copied to clipboard');
-    }).catch(err => {
-      console.error('Failed to copy logs:', err);
+      showAlert('Logs copied', 'success');
+    }).catch(() => {
+      showAlert('Could not copy logs', 'error');
     });
   };
 
@@ -40,29 +39,7 @@ function LogsPanel({ logs, clearLogs }) {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        {/* Informational Section */}
-        <div className="bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 rounded-lg p-4">
-          <div className="flex items-center gap-2 mb-2">
-            <Info className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <h3 className="font-semibold text-blue-900 dark:text-blue-100 text-sm">About Connection Logs</h3>
-          </div>
-          <div className="text-xs text-blue-800 dark:text-blue-200 space-y-2">
-            <p>
-              This section provides a complete history of all VPN connection events, including authentication attempts, connection status changes, and error messages.
-            </p>
-            <div className="mt-2">
-              <p className="font-medium mb-1">How to use:</p>
-              <ul className="list-disc list-inside space-y-0.5 ml-2">
-                <li>Review detailed connection flow and timing information</li>
-                <li>Identify authentication or network errors</li>
-                <li>Copy logs to share with support or for troubleshooting</li>
-                <li>Clear logs to start fresh when needed</li>
-              </ul>
-            </div>
-          </div>
-        </div>
-
-        <div className="h-[450px] overflow-y-auto rounded-md border bg-muted/50 p-4 font-mono text-sm" ref={logsContainerRef}>
+        <div className="h-[calc(100vh-15rem)] [overflow-wrap:anywhere] whitespace-pre-wrap overflow-y-auto rounded-md border bg-muted/50 p-4 font-mono text-sm" ref={logsContainerRef}>
           {logs.length === 0 ? (
             <div className="flex gap-2 text-muted-foreground">
               <span className="font-semibold">Ready</span>
@@ -72,8 +49,8 @@ function LogsPanel({ logs, clearLogs }) {
             <div className="space-y-1">
               {logs.map((log, index) => (
                 <div key={index} className="flex gap-2">
-                  <span className="text-muted-foreground">[{log.timestamp}]</span>
-                  <span className={log.type === 'error' ? 'text-destructive' : log.type === 'success' ? 'font-semibold' : ''}>
+                  <span className="shrink-0 text-muted-foreground">[{log.timestamp}]</span>
+                  <span className={log.type === 'error' ? 'text-destructive' : log.type === 'success' ? 'text-emerald-700' : ''}>
                     {log.message}
                   </span>
                 </div>

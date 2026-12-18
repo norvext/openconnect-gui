@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Button } from './ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 import { Badge } from './ui/badge';
-import { AlertTriangle, RefreshCw, Trash2, Network, CheckCircle2, XCircle, Info } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Trash2, Network, CheckCircle2, XCircle } from 'lucide-react';
 import RouteDeleteModal from './RouteDeleteModal';
 
 function DiagnosticsPanel({ showAlert, addLog, serverUrl, onProblematicRoutesChange, isActive }) {
@@ -157,7 +157,7 @@ function DiagnosticsPanel({ showAlert, addLog, serverUrl, onProblematicRoutesCha
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Network className="h-5 w-5" />
-              <CardTitle>Network Diagnostics</CardTitle>
+              <CardTitle>Network diagnostics</CardTitle>
               {problematicRoutes.length > 0 && (
                 <Badge variant="destructive" className="ml-2">
                   {problematicRoutes.length} Issue{problematicRoutes.length !== 1 ? 's' : ''}
@@ -171,30 +171,10 @@ function DiagnosticsPanel({ showAlert, addLog, serverUrl, onProblematicRoutesCha
           </div>
         </CardHeader>
       <CardContent className="space-y-6">
-        {/* Informational Section */}
-        <div className="bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 rounded-lg p-4">
-          <div className="flex items-center gap-2 mb-2">
-            <Info className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <h3 className="font-semibold text-blue-900 dark:text-blue-100 text-sm">About Network Diagnostics</h3>
-          </div>
-          <div className="text-xs text-blue-800 dark:text-blue-200 space-y-2">
-            <p>
-              This tool helps diagnose and fix network issues that may prevent VPN connections. It provides insights into your system's network configuration.
-            </p>
-            <div className="mt-3">
-              <p className="font-medium mb-1">What to look for:</p>
-              <ul className="list-disc list-inside space-y-1 ml-2">
-                <li><strong>Problematic Routes:</strong> Stale network routes pointing to unreachable gateways (often from previous network connections or VPNs)</li>
-                <li><strong>Connectivity Test:</strong> Check if your VPN server is reachable from your current network</li>
-                <li><strong>Network Interfaces:</strong> View active network interfaces and their IP addresses</li>
-              </ul>
-            </div>
-            <p className="mt-3">
-              <strong>Common Issue:</strong> If you see a route with gateway like <code className="bg-blue-100 dark:bg-blue-900 px-1 rounded">172.20.10.1</code> but you're not on that network anymore,
-              it's likely blocking your VPN connection. Click <strong>Delete</strong> to remove it.
-            </p>
-          </div>
-        </div>
+        <p className="text-sm text-muted-foreground">
+          {serverUrl ? 'Refresh to test the VPN server and update local network details.' :
+            'Enter a VPN server in Connection to test its reachability here.'}
+        </p>
         {/* Connectivity Test */}
         {connectivity && (
           <div>
@@ -271,7 +251,7 @@ function DiagnosticsPanel({ showAlert, addLog, serverUrl, onProblematicRoutesCha
               ))}
             </div>
             <div className="mt-3 text-sm text-muted-foreground">
-              <p>💡 <strong>Tip:</strong> Stale routes can prevent VPN connections. Delete problematic routes to fix connectivity issues.</p>
+              <p>Review the gateway before deleting a route. A flagged route may still be valid on your network.</p>
             </div>
           </div>
         )}

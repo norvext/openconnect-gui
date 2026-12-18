@@ -4,11 +4,14 @@ A macOS desktop app for connecting to VPNs with [OpenConnect](https://www.infrad
 
 ## Screenshots
 
-### Connection tab
-![Connection Tab](screenshots/openconnect-vpn-1.png)
-Connection settings on the left, recent activity on the right.
+### Startup
+![Startup checks](screenshots/startup.png)
 
-### Processes tab
+### Connection
+![Connection Tab](screenshots/openconnect-vpn-1.png)
+VPN settings are on the left. The status, connection button and recent activity are on the right.
+
+### Process monitor
 ![Process Monitor](screenshots/openconnect-vpn-2.png)
 Running OpenConnect processes, with a Kill button that asks for your sudo password.
 
@@ -48,19 +51,19 @@ Later launches work normally. The right-click Open workaround does not help with
 
 ## Usage
 
-The window has four tabs: Connection, Logs, Diagnostics and Processes.
+Use the sidebar to switch between Connection, Logs, Diagnostics and Processes. In a narrow window, hover over an icon to see its name.
 
 ### Connect
 
-1. Fill in the Connection tab:
+1. Open **Connection** and enter the following settings.
    - Server URL, for example `https://vpn.example.com:443`
    - Username and password
    - Protocol (defaults to AnyConnect)
-   - Authentication Method for AnyConnect. Select `2FA` if your gateway requires a manually entered code.
-   - Group or authgroup, if your server uses one
-   - Server certificate, if you need to pin the gateway, for example `pin-sha256:...`.
-2. Click Connect. With `2FA`, enter your code in the first dialog and follow any verification instructions from the gateway. The app asks for your macOS password when it is ready to start the tunnel with `sudo`.
-3. The status badge moves from Disconnected to Connecting to Connected, and the IP in the header updates.
+   - Authentication for AnyConnect. Select `2FA` if your gateway requires a manually entered code.
+   - Group or authgroup under **Advanced settings**, if your server uses one
+   - Server certificate under **Advanced settings**, if you need to pin the gateway, for example `pin-sha256:...`.
+2. Click **Connect** or press Enter in the password field. With `2FA`, enter your code in the first dialog and follow any verification instructions from the gateway. The app asks for your macOS password when it is ready to start the tunnel with `sudo`.
+3. The status changes from Disconnected to Connecting to Connected. The public IP in the header updates automatically. Click the refresh icon to check it again.
 
 ### Profiles
 
@@ -80,7 +83,7 @@ Delete asks for your sudo password and runs `sudo route delete <destination>`. I
 
 Each time you open the Processes tab it lists running processes whose command line matches `sudo ... openconnect`, `/usr/...openconnect` or `/opt/...openconnect`. One connection from this app shows as several rows (sudo, openconnect and the connection script), and the badge on the tab counts all of them ([#13](https://github.com/jadedm/openconnect-gui/issues/13)). Kill asks for your sudo password and sends `SIGKILL`, which drops that VPN connection immediately.
 
-In the installed app this tab currently shows your sudo password, VPN username and VPN password while you are connected. Do not open it while sharing your screen until [#4](https://github.com/jadedm/openconnect-gui/issues/4) is fixed.
+The process list and confirmation dialog omit command arguments in this build. In the previously published app this tab can show your sudo password, VPN username and VPN password while you are connected. Do not open it while sharing your screen until [#4](https://github.com/jadedm/openconnect-gui/issues/4) is fixed.
 
 ### Logs
 
@@ -88,7 +91,9 @@ The Logs tab shows all OpenConnect output as it arrives. Lines from the connecti
 
 ## Troubleshooting
 
-**Startup check fails.** Install OpenConnect with `brew install openconnect`. `expect` should be at `/usr/bin/expect`. A missing OpenConnect or `expect` stops the remaining checks, so fix it and relaunch to see the rest. A missing admin membership is only a warning.
+**Startup check fails.** Install OpenConnect with `brew install openconnect`. `expect` should be at `/usr/bin/expect`. After installing a missing dependency, select **Check again**. The app opens automatically once the checks pass. If your account lacks administrator privileges, review the warning and select **Continue** to open the app.
+
+After a Vite build, run `npm run test:splash` to check startup errors, warnings and retries in a hidden Electron window.
 
 **"Connection failed. This may be due to incorrect sudo password or network issues."** The app shows this message whenever the connection exits with code 1, and "Connection closed with exit code N" for other codes, whatever the cause ([#9](https://github.com/jadedm/openconnect-gui/issues/9)). The Logs tab has the real cause on an `[EXPECT ERROR]` line:
 
@@ -114,7 +119,7 @@ sudo pkill -9 openconnect   # all of them
 
 Saved profiles, passwords included, are plaintext in `profiles.json` in the app's folder under `~/Library/Application Support/`. Leave the password empty before saving to keep it out of the file. Your macOS password is asked for each time and never written to disk. The app looks up your public IP address from api.ipify.org when it starts and whenever the connection status changes.
 
-The app has open security issues, including one that shows your passwords in the Processes tab of the installed app ([#4](https://github.com/jadedm/openconnect-gui/issues/4)). [SECURITY.md](SECURITY.md) lists them, explains how credentials are handled, and says how to report a new one privately.
+The app has open security issues, including one that shows your passwords in the Processes tab of the previously published app ([#4](https://github.com/jadedm/openconnect-gui/issues/4)). [SECURITY.md](SECURITY.md) lists them, explains how credentials are handled, and says how to report a new one privately.
 
 ## Limitations
 

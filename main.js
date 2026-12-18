@@ -18,9 +18,13 @@ let systemChecksComplete = false;
 // Create splash window
 function createSplashWindow() {
   splashWindow = new BrowserWindow({
-    width: 600,
-    height: 700,
-    frame: false,
+    width: 480,
+    height: 440,
+    show: false,
+    backgroundColor: '#ffffff',
+    titleBarStyle: 'hiddenInset',
+    minimizable: false,
+    maximizable: false,
     resizable: false,
     webPreferences: {
       nodeIntegration: true,
@@ -38,6 +42,7 @@ function createSplashWindow() {
   }
 
   splashWindow.center();
+  splashWindow.once('ready-to-show', () => splashWindow?.show());
 
   // Handle splash window events
   splashWindow.on('closed', () => {
@@ -45,150 +50,34 @@ function createSplashWindow() {
   });
 }
 
-// Perform system checks
 async function performSystemChecks() {
-  let progress = 0;
-  const totalChecks = 6;
-  const updateProgress = () => {
-    progress++;
-    const percent = Math.round((progress / totalChecks) * 100);
-    if (splashWindow) {
-      splashWindow.webContents.send('splash-progress', percent);
-    }
-  };
-
+  const warnings = [];
   try {
-    // Check 1: Electron runtime
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-start', 'Application Runtime');
-    }
-    await new Promise(resolve => setTimeout(resolve, 300));
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-complete', 'Application Runtime', true, `Electron v${process.versions.electron}`);
-    }
-    updateProgress();
-
-    // Check 2: File system access
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-start', 'File System Access');
-    }
-    await new Promise(resolve => setTimeout(resolve, 300));
-    try {
-      const userDataPath = app.getPath('userData');
-      if (!fs.existsSync(userDataPath)) {
-        fs.mkdirSync(userDataPath, { recursive: true });
-      }
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'File System Access', true, 'OK');
-      }
-    } catch (error) {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'File System Access', false, error.message);
-      }
-    }
-    updateProgress();
-
-    // Check 3: OpenConnect installation
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-start', 'OpenConnect Binary');
-    }
-    await new Promise(resolve => setTimeout(resolve, 300));
-    const openconnectCheck = await checkOpenConnect();
-    if (openconnectCheck.installed) {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'OpenConnect Binary', true, openconnectCheck.path || 'Found');
-      }
-    } else {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'OpenConnect Binary', false, 'Not installed');
-        splashWindow.webContents.send('splash-error', {
-          message: 'OpenConnect is not installed. Install with: brew install openconnect',
-          action: 'install-openconnect'
-        });
-      }
-      // Don't continue if OpenConnect is not found
-      updateProgress();
-      updateProgress();
-      updateProgress();
-      updateProgress();
-      return false;
-    }
-    updateProgress();
-
-    // Check 4: Expect binary
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-start', 'Expect Binary');
-    }
-    await new Promise(resolve => setTimeout(resolve, 300));
-    const expectCheck = await checkExpect();
-    if (expectCheck.installed) {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'Expect Binary', true, expectCheck.path || 'Found');
-      }
-    } else {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'Expect Binary', false, 'Not installed');
-        splashWindow.webContents.send('splash-error', {
-          message: 'Expect is not installed. It should be pre-installed on macOS. Try: brew install expect',
-          action: null
-        });
-      }
-      updateProgress();
-      updateProgress();
-      return false;
-    }
-    updateProgress();
-
-    // Check 5: Network capabilities
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-start', 'Network Capabilities');
-    }
-    await new Promise(resolve => setTimeout(resolve, 300));
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-complete', 'Network Capabilities', true, 'Available');
-    }
-    updateProgress();
-
-    // Check 6: Sudo privileges
-    if (splashWindow) {
-      splashWindow.webContents.send('system-check-start', 'Sudo Privileges');
-    }
-    await new Promise(resolve => setTimeout(resolve, 300));
-    const sudoCheck = await checkSudoAccess();
-    if (sudoCheck.available) {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-complete', 'Sudo Privileges', true, 'User has sudo access');
-      }
-    } else {
-      if (splashWindow) {
-        splashWindow.webContents.send('system-check-warning', 'Sudo Privileges', 'Sudo required - will prompt when connecting');
-      }
-    }
-    updateProgress();
-
-    // All checks passed
-    if (splashWindow) {
-      splashWindow.webContents.send('splash-complete');
-    }
-    systemChecksComplete = true;
-    return true;
-
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
   } catch (error) {
-    console.error('System check error:', error);
-    if (splashWindow) {
-      splashWindow.webContents.send('splash-error', {
-        message: `System check failed: ${error.message}`
-      });
-    }
-    return false;
+    warnings.push(`Cannot access the profiles folder. ${error.message}`);
   }
+
+  if (!(await checkOpenConnect()).installed) {
+    return { error: 'Install OpenConnect to connect to a VPN.', install: true };
+  }
+  if (!(await checkExpect()).installed) {
+    return { error: 'Expect is missing. Run “brew install expect” in Terminal, then try again.' };
+  }
+  if (!(await checkSudoAccess()).available) {
+    warnings.push('Connecting requires administrator privileges. You may need help from an administrator.');
+  }
+  return { warning: warnings.join(' ') };
 }
 
 // Create main window
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: 1180,
+    height: 800,
+    minWidth: 740,
+    minHeight: 540,
+    backgroundColor: '#f6f8fc',
     show: false, // Don't show immediately
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -231,6 +120,10 @@ function createInstallerWindow() {
   installerWindow = new BrowserWindow({
     width: 700,
     height: 650,
+    minWidth: 540,
+    minHeight: 440,
+    parent: splashWindow,
+    modal: true,
     webPreferences: {
       nodeIntegration: true,
       contextIsolation: false,
@@ -238,8 +131,7 @@ function createInstallerWindow() {
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 10, y: 10 },
     minimizable: false,
-    maximizable: false,
-    alwaysOnTop: true
+    maximizable: false
   });
 
   // Load the installer helper - in dev mode, load from vite server; in production, load from dist
@@ -255,8 +147,6 @@ function createInstallerWindow() {
     installerWindow = null;
   });
 }
-
-// This function is no longer needed - checks are done in splash screen
 
 // Helper function to check OpenConnect
 function openConnectLocations(preferNativeArchitecture) {
@@ -315,6 +205,7 @@ function checkExpect() {
 
     // Fallback to 'which' command
     const checkProcess = spawn('which', ['expect']);
+    checkProcess.on('error', () => resolve({ installed: false }));
     checkProcess.on('close', (code) => {
       if (code === 0) {
         resolve({ installed: true, path: 'expect' });
@@ -331,6 +222,7 @@ function checkSudoAccess() {
     // Check if user is in admin/sudo group
     // Note: This doesn't guarantee they know the password, just that they have potential access
     const checkProcess = spawn('groups');
+    checkProcess.on('error', () => resolve({ available: false }));
     let output = '';
 
     checkProcess.stdout.on('data', (data) => {
@@ -1127,59 +1019,36 @@ ipcMain.handle('get-network-interfaces', async () => {
 });
 
 // Handle successful OpenConnect installation
-ipcMain.on('openconnect-installed', () => {
-  if (installerWindow) {
-    installerWindow.close();
-  }
-  // Refresh the main window to re-check OpenConnect
-  if (mainWindow) {
-    mainWindow.reload();
-  }
+ipcMain.on('openconnect-installed', event => {
+  if (event.sender !== installerWindow?.webContents) return;
+  installerWindow.close();
+  splashWindow?.reload();
 });
 
-// Splash screen IPC handlers
-ipcMain.on('splash-loaded', async () => {
-  // Wait a bit for splash to render, then start system checks
-  setTimeout(async () => {
-    const checksPass = await performSystemChecks();
-
-    if (!checksPass) {
-      // System checks failed, keep splash open
-      return;
-    }
-  }, 500);
+ipcMain.handle('splash-loaded', async event => {
+  if (event.sender !== splashWindow?.webContents) return { error: 'Request denied.' };
+  systemChecksComplete = false;
+  const result = await performSystemChecks();
+  systemChecksComplete = !result.error;
+  return result;
 });
 
-ipcMain.on('splash-ready', () => {
-  // System checks passed, create and show main window
+ipcMain.on('splash-ready', event => {
+  if (event.sender !== splashWindow?.webContents || !systemChecksComplete || mainWindow) return;
   createWindow();
-
-  // Close splash after a short delay
-  setTimeout(() => {
-    if (splashWindow) {
-      splashWindow.close();
+  mainWindow.once('ready-to-show', () => {
+    mainWindow.show();
+    splashWindow?.close();
+    try {
+      if (!tray) createTray();
+    } catch (error) {
+      console.log('Tray icon not found, skipping tray creation');
     }
-  }, 300);
-
-  // Show main window when ready
-  if (mainWindow) {
-    mainWindow.once('ready-to-show', () => {
-      mainWindow.show();
-
-      // Create tray after main window is shown
-      try {
-        if (!tray) {
-          createTray();
-        }
-      } catch (error) {
-        console.log('Tray icon not found, skipping tray creation');
-      }
-    });
-  }
+  });
 });
 
-ipcMain.on('open-installer', () => {
-  createInstallerWindow();
+ipcMain.on('open-installer', event => {
+  if (event.sender === splashWindow?.webContents) createInstallerWindow();
 });
 
 // Helper functions
@@ -1261,15 +1130,12 @@ async function promptForSudoPassword(signal) {
 
 // App lifecycle
 app.whenReady().then(() => {
-  // Show splash screen first
   createSplashWindow();
 
-  // Don't create main window yet - wait for splash to complete
-
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createSplashWindow();
-    }
+    if (splashWindow) return;
+    if (mainWindow) mainWindow.show();
+    else createSplashWindow();
   });
 });
 

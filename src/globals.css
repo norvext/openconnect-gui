@@ -10,3 +10,11 @@
     @apply bg-background text-foreground;
   }
 }
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+
+.drag-region button {
+  -webkit-app-region: no-drag;
+}

@@ -11,12 +11,13 @@ function Alert({ alert, hideAlert }) {
     : 'bg-secondary text-secondary-foreground';
 
   return (
-    <div className={`fixed bottom-6 right-6 flex items-center gap-2 rounded-md px-4 py-3 shadow-lg ${bgColor}`}>
+    <div role={alert.type === 'error' ? 'alert' : 'status'} className={`fixed z-40 bottom-6 right-6 max-w-md [overflow-wrap:anywhere] flex items-center gap-2 rounded-md px-4 py-3 shadow-lg ${bgColor}`}>
       <span className="text-sm">{alert.message}</span>
       <Button
         variant="ghost"
         size="icon"
-        className="h-6 w-6"
+        className="h-6 w-6 shrink-0"
+        aria-label="Dismiss"
         onClick={hideAlert}
       >
         <X className="h-4 w-4" />

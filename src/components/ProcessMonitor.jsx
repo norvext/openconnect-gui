@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
-import { ListChecks, RefreshCw, AlertCircle, Info, XCircle } from 'lucide-react';
+import { ListChecks, RefreshCw, AlertCircle, XCircle } from 'lucide-react';
 import KillProcessModal from './KillProcessModal';
 
 function ProcessMonitor({ onProcessCountChange }) {
@@ -23,7 +23,13 @@ function ProcessMonitor({ onProcessCountChange }) {
       const result = await window.electronAPI.checkRunningProcesses();
 
       if (result.success) {
-        setProcesses(result.processes || []);
+        // Command arguments can include credentials. Keep only the ps columns used below.
+        setProcesses(result.processes.map(line => {
+          const fields = line.trim().split(/\s+/, 11);
+          const [user, pid, cpu, memory] = fields;
+          const name = fields[10]?.split('/').pop() || 'Unknown';
+          return { user, pid, cpu, memory, name };
+        }));
         if (onProcessCountChange) {
           onProcessCountChange(result.count || 0);
         }
@@ -37,22 +43,10 @@ function ProcessMonitor({ onProcessCountChange }) {
     }
   };
 
-  const extractPID = (processString) => {
-    // Process string format: USER PID CPU MEM ... COMMAND
-    const parts = processString.trim().split(/\s+/);
-    return parts[1]; // PID is the second field
-  };
-
-  const handleKillProcess = (processString) => {
-    setProcessToKill(processString);
-  };
-
   const confirmKillProcess = async (password) => {
     if (!processToKill) return null;
 
-    const pid = extractPID(processToKill);
-
-    const result = await window.electronAPI.killProcess(pid, password);
+    const result = await window.electronAPI.killProcess(processToKill.pid, password);
 
     if (result.success) {
       // Success - refresh process list and close modal
@@ -78,7 +72,7 @@ function ProcessMonitor({ onProcessCountChange }) {
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <ListChecks className="h-5 w-5" />
-            <CardTitle>Running OpenConnect Processes</CardTitle>
+            <CardTitle>OpenConnect processes</CardTitle>
             {processes.length > 0 && (
               <Badge variant="default" className="ml-2">
                 {processes.length} Active
@@ -92,29 +86,9 @@ function ProcessMonitor({ onProcessCountChange }) {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        {/* Informational Section */}
-        <div className="bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 rounded-lg p-4">
-          <div className="flex items-center gap-2 mb-2">
-            <Info className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <h3 className="font-semibold text-blue-900 dark:text-blue-100 text-sm">About Process Monitor</h3>
-          </div>
-          <div className="text-xs text-blue-800 dark:text-blue-200 space-y-2">
-            <p>
-              This tool scans your system for running OpenConnect VPN processes, including those started outside this application.
-            </p>
-            <div className="mt-2">
-              <p className="font-medium mb-1">What it shows:</p>
-              <ul className="list-disc list-inside space-y-0.5 ml-2">
-                <li>All active OpenConnect processes on your system</li>
-                <li>Processes started manually via terminal or other tools</li>
-                <li>Connections managed by this app (when active)</li>
-              </ul>
-            </div>
-            <p className="mt-2">
-              <strong>Note:</strong> If you see processes here but aren't connected through this app, they were likely started manually or by another application. Use the Connection tab to manage VPN connections through this GUI.
-            </p>
-          </div>
-        </div>
+        <p className="text-sm text-muted-foreground">
+          Includes connections started in Terminal and other apps. Stopping a process can interrupt an active VPN session.
+        </p>
 
         {error && (
           <div className="flex items-center gap-2 text-destructive text-sm bg-destructive/10 p-3 rounded">
@@ -123,7 +97,7 @@ function ProcessMonitor({ onProcessCountChange }) {
           </div>
         )}
 
-        {!error && processes.length === 0 && (
+        {!error && !loading && processes.length === 0 && (
           <div className="text-center py-8 text-muted-foreground">
             <ListChecks className="h-12 w-12 mx-auto mb-3 opacity-50" />
             <p className="text-sm">No running OpenConnect processes found</p>
@@ -132,34 +106,36 @@ function ProcessMonitor({ onProcessCountChange }) {
         )}
 
         {processes.length > 0 && (
-          <div className="space-y-3">
-            <div className="text-sm text-muted-foreground">
-              Found {processes.length} running OpenConnect {processes.length === 1 ? 'process' : 'processes'}:
-            </div>
-            {processes.map((process, idx) => (
-              <div key={idx} className="bg-muted p-3 rounded font-mono text-xs flex items-start gap-3">
-                <div className="flex-1 break-all">{process}</div>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => handleKillProcess(process)}
-                  className="flex-shrink-0"
-                >
-                  <XCircle className="h-3 w-3 mr-1" />
-                  Kill
-                </Button>
-              </div>
-            ))}
-            <div className="bg-amber-500/10 border border-amber-500/20 rounded p-3">
-              <p className="text-sm text-amber-900 dark:text-amber-200">
-                <strong>Note:</strong> These processes are running independently. Use the Connection tab to manage VPN connections through this app.
-              </p>
-            </div>
-          </div>
+          <table className="w-full text-left text-sm">
+            <thead className="text-xs text-muted-foreground">
+              <tr>
+                {['Process', 'PID', 'User', 'CPU', 'Memory', ''].map(title => (
+                  <th key={title} className="pb-3 font-medium">{title}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {processes.map(process => (
+                <tr key={process.pid} className="border-t tabular-nums">
+                  <td className="max-w-36 truncate font-medium">{process.name}</td>
+                  <td>{process.pid}</td>
+                  <td className="max-w-28 truncate">{process.user}</td>
+                  <td>{process.cpu}%</td>
+                  <td>{process.memory}%</td>
+                  <td className="py-3 text-right">
+                    <Button variant="outline" size="sm" onClick={() => setProcessToKill(process)}
+                      className="text-destructive hover:bg-destructive/5 hover:text-destructive">
+                      <XCircle size={15} />Kill
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
       </CardContent>
       <KillProcessModal
-        process={processToKill}
+        process={processToKill && `${processToKill.name} · PID ${processToKill.pid} · ${processToKill.user}`}
         onConfirm={confirmKillProcess}
         onCancel={cancelKillProcess}
       />

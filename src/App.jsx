@@ -1,23 +1,27 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import ConnectionForm from './components/ConnectionForm';
 import LogsPanel from './components/LogsPanel';
 import DiagnosticsPanel from './components/DiagnosticsPanel';
 import ProcessMonitor from './components/ProcessMonitor';
 import BasicLogs from './components/BasicLogs';
-import Navigation from './components/Navigation';
+import Navigation, { views } from './components/Navigation';
 import Alert from './components/Alert';
 import VpnAuthenticationDialog from './components/VpnAuthenticationDialog';
-import { Badge } from './components/ui/badge';
+import { Button } from './components/ui/button';
+import { Globe2, RefreshCw } from 'lucide-react';
 
 const initialCodeRequest = { kind: 'initial' };
 
 function App() {
-  const [profiles, setProfiles] = useState([]);
+  const [profiles, setProfiles] = useState(null);
   const [currentStatus, setCurrentStatus] = useState('disconnected');
   const [logs, setLogs] = useState([]);
   const [alert, setAlert] = useState({ show: false, message: '', type: 'info' });
-  const [openConnectInstalled, setOpenConnectInstalled] = useState(true);
-  const [ipAddress, setIpAddress] = useState({ current: null, loading: false });
+  const [openConnectInstalled, setOpenConnectInstalled] = useState(false);
+  const [ipAddress, setIpAddress] = useState(null);
+  const ipRequest = useRef(null);
+  const alertTimer = useRef(null);
+  const content = useRef(null);
   const [currentServerUrl, setCurrentServerUrl] = useState('');
   const [currentView, setCurrentView] = useState('connection');
   const [problematicRoutesCount, setProblematicRoutesCount] = useState(0);
@@ -25,7 +29,6 @@ function App() {
   const [initialAuthConfig, setInitialAuthConfig] = useState(null);
   const [vpnAuthentication, setVpnAuthentication] = useState(null);
   const [connectionStarting, setConnectionStarting] = useState(false);
-  const [twoFactorAttempt, setTwoFactorAttempt] = useState(false);
 
   useEffect(() => {
     // Initialize the app
@@ -34,7 +37,9 @@ function App() {
       const { installed } = await window.electronAPI.checkOpenConnect();
       setOpenConnectInstalled(installed);
 
-      if (!installed) {
+      if (installed) {
+        addLog('OpenConnect is available', 'success');
+      } else {
         showAlert('OpenConnect is not installed. Please install it first (brew install openconnect)', 'error');
         addLog('OpenConnect not found. Install with: brew install openconnect', 'error');
       }
@@ -53,7 +58,6 @@ function App() {
     window.electronAPI.onStatusChanged((status) => {
       setCurrentStatus(status);
       if (status === 'connected' || status === 'disconnected') {
-        setTwoFactorAttempt(false);
         setVpnAuthentication(null);
       }
     });
@@ -72,22 +76,27 @@ function App() {
 
   const loadProfiles = async () => {
     const result = await window.electronAPI.loadProfiles();
-    if (result.success) {
-      setProfiles(result.profiles || []);
+    if (result.success && Array.isArray(result.profiles)) {
+      setProfiles(result.profiles);
     } else {
-      showAlert(`Failed to load profiles: ${result.error}`, 'error');
+      showAlert(`Failed to load profiles: ${result.error || 'Invalid profile file'}`, 'error');
     }
   };
 
   const saveProfiles = async (newProfiles) => {
-    const result = await window.electronAPI.saveProfiles(newProfiles);
-    if (!result.success) {
-      showAlert(`Failed to save profiles: ${result.error}`, 'error');
+    try {
+      const result = await window.electronAPI.saveProfiles(newProfiles);
+      if (!result.success) throw new Error(result.error);
+      setProfiles(newProfiles);
+      return true;
+    } catch (error) {
+      showAlert(`Failed to save profiles: ${error.message}`, 'error');
+      return false;
     }
   };
 
   const addLog = (message, type = 'info') => {
-    const timestamp = new Date().toLocaleTimeString();
+    const timestamp = new Date().toLocaleTimeString([], { hourCycle: 'h23' });
     setLogs((prevLogs) => {
       const newLogs = [...prevLogs, { message, type, timestamp }];
       // Limit to 500 entries
@@ -102,10 +111,8 @@ function App() {
 
   const showAlert = (message, type = 'info') => {
     setAlert({ show: true, message, type });
-    // Auto-hide after 5 seconds
-    setTimeout(() => {
-      setAlert((prev) => ({ ...prev, show: false }));
-    }, 5000);
+    clearTimeout(alertTimer.current);
+    alertTimer.current = setTimeout(hideAlert, 5000);
   };
 
   const hideAlert = () => {
@@ -114,13 +121,11 @@ function App() {
 
   const startConnection = (config) => {
     const reportFailure = (message) => {
-      setTwoFactorAttempt(false);
       showAlert(message, 'error');
       addLog(message, 'error');
     };
 
     setConnectionStarting(true);
-    setTwoFactorAttempt(config.authenticationMethod === '2fa');
     addLog('Attempting to connect...', 'info');
     window.electronAPI.connectVPN(config)
       .then((result) => {
@@ -156,11 +161,12 @@ function App() {
   };
 
   const handleDisconnect = async () => {
-    addLog(twoFactorAttempt ? 'Canceling sign-in...' : 'Disconnecting...', 'info');
+    const canceling = currentStatus === 'connecting';
+    addLog(canceling ? 'Canceling sign-in...' : 'Disconnecting...', 'info');
     try {
       const result = await window.electronAPI.disconnectVPN();
       if (!result.success) {
-        showAlert(`${twoFactorAttempt ? 'Cancellation' : 'Disconnect'} failed: ${result.error}`, 'error');
+        showAlert(`${canceling ? 'Cancellation' : 'Disconnect'} failed: ${result.error}`, 'error');
       }
     } catch {
       showAlert('Could not stop the VPN connection.', 'error');
@@ -168,56 +174,46 @@ function App() {
   };
 
   const fetchIpAddress = async () => {
-    setIpAddress((prev) => ({ ...prev, loading: true }));
+    ipRequest.current?.abort();
+    const request = new AbortController();
+    ipRequest.current = request;
+    setIpAddress(null);
+    const timeout = setTimeout(() => request.abort('timeout'), 5000);
     try {
-      const response = await fetch('https://api.ipify.org?format=json', { timeout: 5000 });
-      const data = await response.json();
-      setIpAddress({ current: data.ip, loading: false });
-      addLog(`Current IP: ${data.ip}`, 'info');
-    } catch (error) {
-      setIpAddress({ current: 'Unable to fetch', loading: false });
-      addLog('Failed to fetch IP address', 'error');
+      const response = await fetch('https://api.ipify.org?format=json', { signal: request.signal });
+      const { ip } = await response.json();
+      if (!response.ok || typeof ip !== 'string' || !ip) throw new Error();
+      setIpAddress(ip);
+      addLog(`Current IP: ${ip}`);
+    } catch {
+      if (!request.signal.aborted || request.signal.reason === 'timeout') {
+        setIpAddress('Unavailable');
+        addLog('Failed to fetch IP address', 'error');
+      }
+    } finally {
+      clearTimeout(timeout);
     }
   };
 
   useEffect(() => {
-    // Fetch IP on mount
-    fetchIpAddress();
-  }, []);
-
-  useEffect(() => {
-    // Fetch IP when connection status changes to connected or disconnected
-    if (currentStatus === 'connected' || currentStatus === 'disconnected') {
-      setTimeout(() => {
-        fetchIpAddress();
-      }, 2000); // Wait 2 seconds for route changes to take effect
-    }
+    if (currentStatus !== 'connected' && currentStatus !== 'disconnected') return;
+    // Allow route changes to settle after a status transition.
+    const timer = setTimeout(fetchIpAddress, ipRequest.current ? 2000 : 0);
+    setIpAddress(null);
+    return () => {
+      clearTimeout(timer);
+      ipRequest.current?.abort();
+    };
   }, [currentStatus]);
 
+  useEffect(() => {
+    content.current.scrollTop = 0;
+  }, [currentView]);
+
+  const status = connectionStarting && currentStatus === 'disconnected' ? 'connecting' : currentStatus;
+
   return (
-    <div className="h-screen bg-background flex flex-col overflow-hidden">
-      {/* Title bar spacer for macOS traffic lights */}
-      <div className="h-10 flex-shrink-0" style={{ WebkitAppRegion: 'drag' }} />
-
-      {/* Header */}
-      <header className="px-6 pb-3 flex items-center justify-between flex-shrink-0">
-        <h1 className="text-3xl font-bold">OpenConnect VPN</h1>
-        <div className="flex items-center gap-3">
-          {ipAddress.current && (
-            <div className="text-sm">
-              <span className="text-muted-foreground">IP: </span>
-              <span className="font-mono font-semibold">
-                {ipAddress.loading ? 'Loading...' : ipAddress.current}
-              </span>
-            </div>
-          )}
-          <Badge variant={currentStatus === 'connected' ? 'default' : currentStatus === 'connecting' ? 'secondary' : 'outline'}>
-            {currentStatus.charAt(0).toUpperCase() + currentStatus.slice(1)}
-          </Badge>
-        </div>
-      </header>
-
-      {/* Navigation */}
+    <div className="flex h-screen overflow-hidden bg-[#f6f8fc]">
       <Navigation
         currentView={currentView}
         onViewChange={setCurrentView}
@@ -225,59 +221,55 @@ function App() {
         runningProcessesCount={runningProcessesCount}
       />
 
-      {/* Main Content */}
-      <div className="flex-1 overflow-auto">
-        {currentView === 'connection' && (
-          <div className="px-6 py-6">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <ConnectionForm
-                profiles={profiles}
-                setProfiles={setProfiles}
-                currentStatus={currentStatus}
-                openConnectInstalled={openConnectInstalled}
-                showAlert={showAlert}
-                addLog={addLog}
-                saveProfiles={saveProfiles}
-                onServerChange={setCurrentServerUrl}
-                onConnect={handleConnect}
-                onDisconnect={handleDisconnect}
-                connectionStarting={connectionStarting}
-                twoFactorAttempt={twoFactorAttempt}
-              />
-              <BasicLogs
-                logs={logs}
-                onViewAllLogs={() => setCurrentView('logs')}
-              />
+      <main ref={content} className="min-w-0 flex-1 overflow-auto">
+        <div className="mx-auto max-w-[1160px] px-5 pb-7 lg:px-7 xl:px-10">
+          <header className="drag-region flex h-24 items-center justify-between gap-4 pt-4">
+            <h1 className="text-[28px] font-bold tracking-tight">{views[currentView].label}</h1>
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              {currentView !== 'connection' && (
+                <span role="status" className="mr-2 border-r pr-4 font-medium capitalize">{status}</span>
+              )}
+              <Globe2 size={16} />
+              Public IP
+              <span className="max-w-[180px] truncate font-mono text-[13px] font-medium text-foreground [-webkit-app-region:no-drag]" title={ipAddress}>
+                {ipAddress || 'Checking…'}
+              </span>
+              <Button variant="ghost" size="icon" className="h-8 w-8" title="Refresh public IP"
+                aria-label="Refresh public IP" onClick={fetchIpAddress} disabled={!ipAddress}>
+                <RefreshCw size={15} className={!ipAddress ? 'motion-safe:animate-spin' : ''} />
+              </Button>
             </div>
+          </header>
+          <div hidden={currentView !== 'connection'}>
+            <ConnectionForm
+              profiles={profiles}
+              status={status}
+              openConnectInstalled={openConnectInstalled}
+              showAlert={showAlert}
+              addLog={addLog}
+              saveProfiles={saveProfiles}
+              onServerChange={setCurrentServerUrl}
+              onConnect={handleConnect}
+              onDisconnect={handleDisconnect}
+              connectionStarting={connectionStarting}
+            >
+              <BasicLogs logs={logs} onViewAllLogs={() => setCurrentView('logs')} />
+            </ConnectionForm>
           </div>
-        )}
-
-        {currentView === 'logs' && (
-          <div className="px-6 py-6">
-            <LogsPanel logs={logs} clearLogs={clearLogs} />
-          </div>
-        )}
-
-        {currentView === 'diagnostics' && (
-          <div className="px-6 py-6">
+          {currentView === 'logs' && <LogsPanel logs={logs} clearLogs={clearLogs} showAlert={showAlert} />}
+          {currentView === 'diagnostics' && (
             <DiagnosticsPanel
               showAlert={showAlert}
               addLog={addLog}
               serverUrl={currentServerUrl}
               onProblematicRoutesChange={setProblematicRoutesCount}
-              isActive={currentView === 'diagnostics'}
+              isActive
             />
-          </div>
-        )}
+          )}
+          {currentView === 'processes' && <ProcessMonitor onProcessCountChange={setRunningProcessesCount} />}
+        </div>
+      </main>
 
-        {currentView === 'processes' && (
-          <div className="px-6 py-6">
-            <ProcessMonitor onProcessCountChange={setRunningProcessesCount} />
-          </div>
-        )}
-      </div>
-
-      {/* Alert Box */}
       <Alert alert={alert} hideAlert={hideAlert} />
 
       {initialAuthConfig && (
@@ -290,13 +282,6 @@ function App() {
           onReply={replyToVpnAuthentication}
         />
       )}
-
-      {/* Footer */}
-      <footer className="flex-shrink-0 px-6 py-2 border-t bg-muted/30">
-        <div className="flex justify-end">
-          <span className="text-xs text-muted-foreground">v1.0.0</span>
-        </div>
-      </footer>
     </div>
   );
 }

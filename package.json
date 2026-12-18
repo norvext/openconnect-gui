@@ -13,7 +13,8 @@
     "electron:build": "vite build && electron-builder",
     "start": "npm run electron:dev",
     "package": "npm run build && electron-builder",
-    "test:expect": "bash test/vpn-connect.test.sh"
+    "test:expect": "bash test/vpn-connect.test.sh",
+    "test:splash": "electron test/splash.js"
   },
   "keywords": [
     "openconnect",
