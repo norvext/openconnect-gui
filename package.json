@@ -14,7 +14,8 @@
     "start": "npm run electron:dev",
     "package": "npm run build && electron-builder",
     "test:expect": "bash test/vpn-connect.test.sh",
-    "test:splash": "electron test/splash.js"
+    "test:splash": "electron test/splash.js",
+    "test:routing": "node --test test/*.test.js"
   },
   "keywords": [
     "openconnect",
@@ -55,6 +56,7 @@
     "files": [
       "main.js",
       "anyconnect.js",
+      "routing.js",
       "preload.js",
       "dist/pages/**/*",
       "dist/assets/**/*",

@@ -51,7 +51,7 @@ Later launches work normally. The right-click Open workaround does not help with
 
 ## Usage
 
-Use the sidebar to switch between Connection, Logs, Diagnostics and Processes. In a narrow window, hover over an icon to see its name.
+Use the sidebar to switch between Connection, Routing, Logs, Diagnostics and Processes. In a narrow window, hover over an icon to see its name.
 
 ### Connect
 
@@ -70,6 +70,31 @@ Use the sidebar to switch between Connection, Logs, Diagnostics and Processes. I
 Enter a profile name and click Save Profile. Pick a saved profile from the dropdown to fill the form, or click the trash icon next to it to delete it.
 
 Profiles are stored in plaintext, password included. To keep the password out of the file, leave the password field empty before saving and type it in each time you connect.
+
+### Split tunneling with Mihomo
+
+One AnyConnect connection can share a session with a selected OpenVPN exit. If the app does not include [Mihomo](https://github.com/MetaCubeX/mihomo/releases), install it with `brew install mihomo` (1.19.35 or later). Leave its background service off. Split mode uses the native AnyConnect authentication helper for both password and 2FA sign-in.
+
+1. In **Connection**, select or fill in the Cisco AnyConnect profile.
+2. In **Routing**, import one or more trusted `.ovpn` files and select a server. Import enables **Use Mihomo**. For HideMyName, choose the download with keys embedded in each file.
+3. Enter one rule per line. An exact name takes priority over a suffix, then the most specific suffix wins. IPv4 rules follow the domain rules.
+
+   | Field | Example | Destination |
+   | --- | --- | --- |
+   | Cisco AnyConnect | `*.corp.example`, `10.20.0.0/16`, `10.8.1.4` | Cisco tunnel |
+   | Direct connection | `public.corp.example` | Wi-Fi or Ethernet |
+   | All other internet traffic | No rule needed | Selected OpenVPN server |
+
+4. Return to **Connection**. Use **Save Profile** to keep the rules, file paths, checksums and selection. Keep the files in place. If a file changes, import it again. The app does not copy the OpenVPN keys or save the separate OpenVPN password.
+5. Enter OpenVPN credentials if requested and click **Connect both**. To switch servers, disconnect, choose another profile in **Routing** and reconnect. Turn **Use Mihomo** off to restore the normal single-VPN flow.
+
+Use a single `remote`, `dev tun`, TCP or UDP, inline `<ca>`, and either inline `<cert>` and `<key>` or `auth-user-pass`. The importer accepts a subset of OpenVPN settings, including embedded TLS keys. It rejects external key files, scripts, plugins and unsupported verification options. Provider routes and DNS settings do not override the rules.
+
+`*.corp.example` includes the domain itself and its subdomains. Use system DNS so Mihomo can associate connections with names. Apps with private DNS can bypass name matching. Cisco names use the gateway's IPv4 DNS servers. Direct names and the OpenVPN server name use Cloudflare DNS over the physical interface. Other names use Cloudflare or Quad9 over OpenVPN. The app checks the selected exit via HTTPS to `1.1.1.1` at startup and every minute.
+
+This mode requires an IPv4 Cisco gateway and a Wi-Fi or Ethernet uplink. Mihomo rejects captured IPv6 connections. Local network routes and apps that bind their own interfaces can bypass TUN. Reconnect after changing uplinks. **There is no system kill switch.** While Mihomo runs, OpenVPN traffic has no direct fallback. When either client exits, the session ends and macOS can resume ordinary routing.
+
+Run `npm run test:routing` for synthetic profiles and simulated process lifecycles. Set `MIHOMO_TEST_BIN` to an absolute binary path to also validate the generated configuration and test routing through three loopback proxies. The live test has no TUN, system DNS changes, VPN credentials or administrator privileges.
 
 ### Diagnostics
 
@@ -127,7 +152,7 @@ The app has open security issues, including one that shows your passwords in the
 - The published build is unsigned, so the first launch needs the step above.
 - Manual 2FA is available for AnyConnect. Browser sign-in, push approval, and [certificate login](https://github.com/jadedm/openconnect-gui/discussions/15) are outside the supported sign-in flows.
 - Reconnect is limited to what OpenConnect does itself: it retries a dropped connection for 60 seconds. After that you reconnect by hand ([idea](https://github.com/jadedm/openconnect-gui/discussions/17)).
-- [One connection at a time](https://github.com/jadedm/openconnect-gui/discussions/26).
+- One active connection profile at a time. Split tunneling adds one selected OpenVPN exit to an AnyConnect profile.
 - The menu bar icon [cannot connect or disconnect](https://github.com/jadedm/openconnect-gui/discussions/25).
 - Light theme only.
 

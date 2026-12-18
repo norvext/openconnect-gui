@@ -240,8 +240,10 @@ function App() {
               </Button>
             </div>
           </header>
-          <div hidden={currentView !== 'connection'}>
+          <div hidden={!['connection', 'routing'].includes(currentView)}>
             <ConnectionForm
+              routingView={currentView === 'routing'}
+              onViewChange={setCurrentView}
               profiles={profiles}
               status={status}
               openConnectInstalled={openConnectInstalled}

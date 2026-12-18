@@ -1,0 +1,119 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const cp = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
+
+// Test the actual stdin handoff and process supervision. Only temporary stubs may be launched.
+async function session(t, mode) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'split-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.mkdirSync(path.join(dir, 'lib'));
+  fs.writeFileSync(path.join(dir, 'lib/libopenconnect.5.dylib'), '');
+  function stub(file, script) {
+    const name = path.join(dir, 'bin', file);
+    fs.writeFileSync(name, '#!/bin/sh\n' + script, { mode: 0o700 });
+    return name;
+  }
+  const helper = stub('auth', 'exec "' + process.execPath + '" "$FAKE/auth.js"');
+  fs.writeFileSync(path.join(dir, 'auth.js'), `process.stdin.once('data', input => {
+    require('fs').writeFileSync(process.env.FAKE + '/method', input.toString('ascii', 0, 1));
+    const fields = ['https://corp.example/', '', 'sha256:dummy', 'test-cookie'];
+    process.stdout.write('S');
+    for (const field of fields) {
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(field.length);
+      process.stdout.write(size);
+      process.stdout.write(field);
+    }
+    process.stdin.destroy();
+  });`);
+  const oc = stub('openconnect', `
+    read -r cookie
+    [ "$cookie" = test-cookie ] || exit 2
+    trap 'echo stopped > "$FAKE/oc.stop"; exit 0' TERM
+    echo "$$" > "$FAKE/oc.pid"
+    echo 'OCGUI_NETWORK utun88 en8 192.0.2.77 10.0.0.2' >&2
+    echo 'Configured as 10.0.0.2, with SSL connected'
+    while [ "$1" != --script ]; do shift || exit 5; done
+    reason=connect TUNDEV=utun7 INTERNAL_IP4_ADDRESS=10.0.0.2 VPNGATEWAY=192.0.2.1 INTERNAL_IP4_DNS=10.0.0.53 /bin/sh -c "$2" || exit 6
+    while :; do sleep 0.05; done`);
+  const mihomo = stub('mihomo', `
+    trap 'echo stopped > "$FAKE/mi.stop"; exit 0' TERM
+    cat > "$FAKE/input.json"
+    echo "$$" > "$FAKE/mi.pid"
+    echo '[TUN] Tun adapter listening at: utun8'
+    if [ "$MODE" = fail ]; then exit 1; fi
+    sleep 0.08
+    echo 'Health Checked, proxy: OPENVPN, url: https://1.1.1.1/cdn-cgi/trace, alive: true, delay: 30 ms'
+    while :; do sleep 0.05; done`);
+  const spawn = cp.spawn;
+  stub('ifconfig', 'echo "$@" > "$FAKE/ifconfig"');
+  stub('route', 'case "$2" in get) echo "interface: en0" ;; add) echo "$@" > "$FAKE/route" ;; *) exit 1 ;; esac');
+  t.mock.method(cp, 'spawn', (file, args, opts) => {
+    if (file === '/usr/bin/sudo') {
+      args = args.slice(args.indexOf('--') + 1);
+      file = args.shift();
+      assert.ok(['/bin/bash', '/bin/sh'].includes(file));
+      assert.ok(args.includes(fs.realpathSync(oc)) && args.includes(mihomo));
+      assert.doesNotMatch(args.join(' '), /test-cookie|dummy-password|private-key/);
+      const script = args.indexOf('--script') + 1;
+      assert.ok(script);
+      args[script] = args[script].replaceAll('/sbin/', '"$FAKE/bin/"');
+      assert.doesNotMatch(args[script], /\/sbin\//);
+    } else assert.equal(file, helper);
+    return spawn(file, args, { ...opts, env: { PATH: '/usr/bin:/bin', MODE: mode, FAKE: dir } });
+  });
+  delete require.cache[require.resolve('../anyconnect')];
+  const { AnyConnectAttempt } = require('../anyconnect');
+  const attempt = new AnyConnectAttempt(() => {});
+  let connected = false;
+  const running = attempt.run(helper, {
+    executables: [oc], server: 'https://corp.example', authgroup: '', serverCert: '',
+    username: 'user', password: 'dummy-password', code: mode === 'password' ? '' : '123456',
+    passwordOnly: mode === 'password',
+    routing: { executable: mihomo, routes: { cisco: '*.corp.example', direct: 'bank.example' },
+      openvpn: { key: 'private-key' } }
+  }, async () => 'admin', 'vpnc-script', () => { connected = true; });
+  running.catch(() => {});
+  t.after(async () => { attempt.cancel(); await running.catch(() => {}); });
+  const timeout = setTimeout(() => attempt.cancel(), 3500);
+  t.after(() => clearTimeout(timeout));
+  const read = file => fs.readFileSync(path.join(dir, file), 'utf8').trim();
+  return { attempt, running, read, connected: () => connected };
+}
+
+test('waits for the OpenVPN probe and closes both children on disconnect', async t => {
+  const s = await session(t, 'password');
+  for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
+  assert.equal(s.connected(), true);
+  assert.equal(s.read('method'), 'P');
+  assert.match(s.read('ifconfig'), /^utun7 inet 10\.0\.0\.2 /);
+  assert.equal(s.read('route'), '-n add -inet -ifscope utun7 default -interface utun7');
+  const config = JSON.parse(s.read('input.json'));
+  assert.equal(config.proxies[2].key, 'private-key');
+  assert.equal(config.proxies[0]['interface-name'], 'utun7');
+  s.attempt.cancel();
+  await s.running;
+  assert.equal(s.read('oc.stop'), 'stopped');
+  assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('Mihomo failure before a successful probe stops Cisco without reporting Connected', async t => {
+  const s = await session(t, 'fail');
+  await assert.rejects(s.running, /Mihomo/);
+  assert.equal(s.read('method'), 'I');
+  assert.equal(s.connected(), false);
+  assert.equal(s.read('oc.stop'), 'stopped');
+});
+
+test('unexpected Cisco exit does not leave Mihomo running', async t => {
+  const s = await session(t, '2fa');
+  for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
+  process.kill(Number(s.read('oc.pid')), 'SIGTERM');
+  await assert.rejects(s.running, /disconnected/);
+  assert.equal(s.read('mi.stop'), 'stopped');
+});

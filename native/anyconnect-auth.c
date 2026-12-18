@@ -45,6 +45,7 @@ struct attempt {
     bool group_applied;
     bool password_submitted;
     bool code_submitted;
+    bool password_only;
 };
 
 // Each frame starts with a tag and carries a fixed number of length-prefixed fields.
@@ -52,6 +53,7 @@ enum {
     MAX_FIELD_BYTES = 65536,
     MAX_INSTRUCTION_BYTES = 16384,
     START = 'I',
+    PASSWORD_ONLY = 'P',
     CODE = 'C',
     AMBIGUOUS = 'A',
     METHOD = 'M',
@@ -366,6 +368,8 @@ static int process_form(void *data, struct oc_auth_form *form)
 
     bool code = false;
     if (response) {
+        if (attempt->password_only)
+            return reject_form(attempt, "unsupported");
         int result = request_answer(attempt, form, response, request, &code);
         if (result != OC_FORM_RESULT_OK)
             return result;
@@ -419,7 +423,7 @@ static bool match_resolved_address(char *resolve, size_t size, struct openconnec
 
 static bool report_authenticated(struct attempt *attempt)
 {
-    if (!attempt->code_submitted) {
+    if (!attempt->password_only && !attempt->code_submitted) {
         attempt->error = "second-factor";
         return false;
     }
@@ -483,8 +487,9 @@ int main(int argc, char *argv[])
         cancelled = true;
         goto done;
     }
-    if (tag != START)
+    if (tag != START && tag != PASSWORD_ONLY)
         goto done;
+    attempt.password_only = tag == PASSWORD_ONLY;
     for (size_t index = 0; index < sizeof(fields) / sizeof(*fields); ++index) {
         fields[index] = read_field();
         if (!fields[index])

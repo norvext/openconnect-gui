@@ -2,12 +2,13 @@ const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { buildConfig, networkScript, routingWatcher } = require('./routing');
 
 const fieldLimit = 64 * 1024;
 // OpenConnect 9.12 and later read at most 4096 bytes from --cookie-on-stdin.
 const cookieLimit = 4096;
 const fieldCounts = { A: 1, C: 1, M: 1, S: 4, E: 1, X: 0 };
-const libraryError = 'AnyConnect 2FA needs a compatible OpenConnect library. Reinstall or update OpenConnect using Homebrew or the standalone installer.';
+const libraryError = 'AnyConnect needs a compatible OpenConnect library. Reinstall or update OpenConnect using Homebrew or the standalone installer.';
 const authErrors = {
   library: libraryError,
   gateway: 'The VPN gateway rejected sign-in or could not be reached.',
@@ -143,14 +144,25 @@ function authenticate(attempt, helper, executablePath, config, emit) {
     });
 
     try {
-      sendFrame(child.stdin, 'I', [config.server, config.authgroup, config.serverCert, config.username, config.password]);
+      sendFrame(child.stdin, config.passwordOnly ? 'P' : 'I', [config.server, config.authgroup, config.serverCert, config.username, config.password]);
     } catch (error) {
       stop(error);
     }
   });
 }
 
-function startTunnel(attempt, session, password, vpncScript, onConnected) {
+function scanLines(onLine) {
+  let pending = '';
+  const read = chunk => {
+    const lines = (pending + chunk.toString()).split('\n');
+    pending = lines.pop().slice(0, 4096);
+    for (const line of lines) onLine(line.trim());
+  };
+  read.flush = () => { if (pending) onLine(pending.trim()); };
+  return read;
+}
+
+function startTunnel(attempt, session, password, vpncScript, onConnected, routing) {
   const [url, resolveAddress, fingerprint, cookie] = session.fields;
   session.fields[3] = '';
   let cookieLine = cookie + '\n';
@@ -161,7 +173,11 @@ function startTunnel(attempt, session, password, vpncScript, onConnected) {
   const args = ['--protocol=anyconnect', '--non-inter', '--cookie-on-stdin', '--reconnect-timeout=60',
     '--dtls-ciphers=DEFAULT', `--server=${url}`, `--servercert=${fingerprint}`];
   if (resolveAddress) args.push(`--resolve=${resolveAddress}`);
-  if (vpncScript && vpncScript !== 'vpnc-script') {
+  // OpenConnect also prints gateway messages. Only accept our hook's interface details.
+  const marker = 'OCGUI_NETWORK_' + randomUUID();
+  if (routing) {
+    args.push('--disable-ipv6', '--script', networkScript.replaceAll('OCGUI_NETWORK', marker));
+  } else if (vpncScript && vpncScript !== 'vpnc-script') {
     // OpenConnect interprets --script as shell text.
     args.push('--script', "'" + vpncScript.replaceAll("'", "'\\''") + "'");
   }
@@ -172,7 +188,8 @@ function startTunnel(attempt, session, password, vpncScript, onConnected) {
   const ready = randomUUID();
   const wrapper = `
     ready=$1
-    shift
+    router=$2
+    shift 2
     printf '%s\\n' "$ready" >&2
     IFS= read -r cookie || exit 1
     LC_ALL=C
@@ -182,30 +199,35 @@ function startTunnel(attempt, session, password, vpncScript, onConnected) {
     unset cookie
     exec 3<&0
     (
-      IFS= read -r stop <&3
+      ${routing ? routingWatcher : 'IFS= read -r stop <&3'}
       kill -TERM "$vpn" 2>/dev/null || exit 0
-      /bin/sleep 5
+      /bin/sleep 5 >/dev/null 2>&1 &
+      wait $!
       kill -KILL "$vpn" 2>/dev/null
     ) &
     watcher=$!
     wait "$vpn"
     result=$?
     kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
     exit "$result"
   `;
   const child = spawn('/usr/bin/sudo', ['-S', '-p', sudoPrompt, '--', '/bin/sh', '-c',
-    wrapper, 'sh', ready, session.executable, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+    wrapper, 'sh', ready, routing?.executable || '', session.executable, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
   attempt.child = child;
   attempt.stopTunnel = () => child.stdin.end();
 
   return new Promise((resolve, reject) => {
     let preamble = '';
-    let tunnelLine = '';
     let suppliedCookie = false;
     let connected = false;
+    let configured = false;
+    let sentConfig = false;
+    let listening = false;
+    let healthy = false;
     let failure;
     const timer = setTimeout(() => {
-      failure = 'Timed out starting the VPN tunnel.';
+      failure = routing ? 'Timed out starting split tunneling. Check Mihomo and your OpenVPN profile.' : 'Timed out starting the VPN tunnel.';
       attempt.stopTunnel();
     }, 60000);
     timer.unref();
@@ -233,26 +255,52 @@ function startTunnel(attempt, session, password, vpncScript, onConnected) {
         }
       }
     };
-    child.stderr.on('data', handleSudo);
-
-    child.stdout.on('data', chunk => {
-      handleSudo(chunk);
-      if (attempt.signal.aborted || connected || failure) return;
-      tunnelLine += chunk.toString();
-      const lines = tunnelLine.split('\n');
-      tunnelLine = lines.pop().slice(-4096);
-      if (suppliedCookie && lines.some(line => /^Configured as .+, with SSL/.test(line))) {
+    const onLine = line => {
+      if (attempt.signal.aborted || (connected && !routing) || failure) return;
+      if (!suppliedCookie) return;
+      if (/^Configured as .+, with SSL/.test(line)) configured = true;
+      if (routing) {
+        try {
+          if (line.startsWith(marker + ' ') && !sentConfig) {
+            const [, tun, uplink, gateway, ...dns] = line.split(/\s+/);
+            const config = buildConfig(routing.routes, routing.openvpn, { tun, uplink, gateway, dns });
+            child.stdin.write(JSON.stringify(config) + '\n');
+            routing.openvpn = null;
+            sentConfig = true;
+          }
+          if (line === marker + '_FAILED') throw new Error('Could not configure the Cisco network interface.');
+          if (!sentConfig) return;
+          if (line.includes('Start TUN listening error')) throw new Error('Mihomo could not configure TUN and DNS.');
+          if (line.includes('[TUN] Tun adapter listening at:')) listening = true;
+          if (line.includes('Health Checked, proxy: OPENVPN,')) {
+            healthy = line.includes('alive: true');
+            if (!healthy && !connected) throw new Error('OpenVPN connection failed. Check the profile and credentials.');
+            if (connected) routing.onHealth(healthy);
+          }
+        } catch (error) {
+          failure = error.message;
+          attempt.stopTunnel();
+          return;
+        }
+      }
+      if (!connected && configured && (!routing || (sentConfig && listening && healthy))) {
         connected = true;
         clearTimeout(timer);
         onConnected();
       }
-    });
+    };
+    const stdout = scanLines(onLine);
+    const stderr = scanLines(onLine);
+    child.stdout.on('data', chunk => { handleSudo(chunk); stdout(chunk); });
+    child.stderr.on('data', chunk => { handleSudo(chunk); stderr(chunk); });
 
     let finished = false;
     const finish = () => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      stdout.flush();
+      stderr.flush();
       attempt.child = null;
       attempt.stopTunnel = null;
       cookieLine = '';
@@ -260,7 +308,8 @@ function startTunnel(attempt, session, password, vpncScript, onConnected) {
       child.stdout.destroy();
       child.stderr.destroy();
       if (attempt.signal.aborted) resolve();
-      else reject(new Error(failure || (connected ? 'VPN disconnected.' : 'OpenConnect could not establish the VPN tunnel.')));
+      else reject(new Error(failure || (connected ? 'VPN disconnected.' :
+        (sentConfig ? 'Mihomo stopped during setup. Check its version and the OpenVPN profile.' : 'OpenConnect could not establish the VPN tunnel.'))));
     };
     child.once('exit', finish);
     child.once('close', finish);
@@ -298,7 +347,7 @@ class AnyConnectAttempt {
       }
       const password = await promptForPassword(this.signal);
       if (password && !this.signal.aborted) {
-        await startTunnel(this, session, password, vpncScript, onConnected);
+        await startTunnel(this, session, password, vpncScript, onConnected, config.routing);
       }
     } finally {
       this.code = '';

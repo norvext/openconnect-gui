@@ -1,10 +1,11 @@
-import { Activity, Layers, PlugZap, ScrollText } from 'lucide-react';
+import { Activity, Layers, PlugZap, Route, ScrollText } from 'lucide-react';
 import { Badge } from './ui/badge';
 import { ShieldMark } from './ConnectionArt';
 import { version } from '../../package.json';
 
 export const views = {
   connection: { label: 'Connection', icon: PlugZap },
+  routing: { label: 'Routing', icon: Route },
   logs: { label: 'Logs', icon: ScrollText },
   diagnostics: { label: 'Diagnostics', icon: Activity },
   processes: { label: 'Processes', icon: Layers },

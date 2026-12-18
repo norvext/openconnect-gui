@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Profile management methods
   saveProfiles: (profiles) => ipcRenderer.invoke('save-profiles', profiles),
   loadProfiles: () => ipcRenderer.invoke('load-profiles'),
+  importOpenVPN: () => ipcRenderer.invoke('import-openvpn'),
 
   // Process management
   checkRunningProcesses: () => ipcRenderer.invoke('check-running-processes'),

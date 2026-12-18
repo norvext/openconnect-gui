@@ -4,8 +4,11 @@ import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
-import { ChevronDown, Eye, EyeOff, Info, Power, Save, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Eye, EyeOff, Info, Power, Route, Save, SlidersHorizontal, Trash2 } from 'lucide-react';
 import ConnectionArt from './ConnectionArt';
+import RoutingPanel from './RoutingPanel';
+
+const emptyRouting = { enabled: false, profiles: [], selected: '', cisco: '', direct: '' };
 
 const emptyProfile = {
   profileName: '',
@@ -19,6 +22,8 @@ const emptyProfile = {
 };
 
 function ConnectionForm({
+  routingView,
+  onViewChange,
   profiles,
   children,
   status,
@@ -35,6 +40,9 @@ function ConnectionForm({
   const [selectedProfile, setSelectedProfile] = useState('__new__');
   const [showPassword, setShowPassword] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const [routing, setRouting] = useState(emptyRouting);
+  const [openvpnUser, setOpenvpnUser] = useState('');
+  const [openvpnPassword, setOpenvpnPassword] = useState('');
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
@@ -45,8 +53,11 @@ function ConnectionForm({
 
   const handleProfileSelect = (profileName) => {
     setShowPassword(false);
+    setOpenvpnUser('');
+    setOpenvpnPassword('');
     const profile = profileName === '__new__' ? null : profiles.find(p => p.name === profileName);
     setSelectedProfile(profile?.name || '__new__');
+    setRouting(profile?.routing || emptyRouting);
     setAdvanced(Boolean(profile?.authgroup || profile?.serverCert));
     setFormData(profile ? {
       profileName: profile.name,
@@ -64,6 +75,8 @@ function ConnectionForm({
   const locked = status !== 'disconnected';
   const anyConnect = formData.protocol === 'anyconnect';
   const authenticationMethod = anyConnect ? formData.authenticationMethod : undefined;
+  const split = anyConnect && routing.enabled;
+  const server = routing.profiles.find(item => item.file === routing.selected);
 
   const handleConnect = () => {
     if (locked || !openConnectInstalled) return;
@@ -72,8 +85,20 @@ function ConnectionForm({
       return;
     }
 
+    if (split && !server) {
+      showAlert('Select an OpenVPN profile in Routing.', 'error');
+      return;
+    }
+    if (split && server.needsPassword && (!openvpnUser.trim() || !openvpnPassword)) {
+      showAlert('Enter the OpenVPN username and password.', 'error');
+      return;
+    }
     setShowPassword(false);
     onConnect({
+      routing: split ? {
+        cisco: routing.cisco, direct: routing.direct, profile: server,
+        username: openvpnUser.trim(), password: openvpnPassword
+      } : undefined,
       server: formData.serverUrl.trim(),
       username: formData.username.trim(),
       password: authenticationMethod === '2fa' ? formData.password : formData.password.trim(),
@@ -82,6 +107,7 @@ function ConnectionForm({
       authenticationMethod,
       serverCert: formData.serverCert?.trim() || undefined
     });
+    setOpenvpnPassword('');
   };
 
   const handleSaveProfile = async () => {
@@ -97,6 +123,7 @@ function ConnectionForm({
 
     const profile = {
       name: formData.profileName,
+      routing: anyConnect ? routing : undefined,
       server: formData.serverUrl,
       username: formData.username,
       password: formData.password,
@@ -128,6 +155,26 @@ function ConnectionForm({
       addLog(message);
     }
   };
+
+  if (routingView) {
+    return (
+      <RoutingPanel
+        value={routing}
+        onChange={next => {
+          if (next.selected !== routing.selected || next.profiles !== routing.profiles) {
+            setOpenvpnUser('');
+            setOpenvpnPassword('');
+          }
+          setRouting(next);
+        }}
+        name={formData.profileName}
+        anyConnect={anyConnect}
+        disabled={locked}
+        showAlert={showAlert}
+        onBack={() => onViewChange('connection')}
+      />
+    );
+  }
 
   return (
     <div className="grid grid-cols-[minmax(0,1.46fr)_minmax(268px,1fr)] items-start gap-4 lg:gap-6">
@@ -257,6 +304,31 @@ function ConnectionForm({
                 </div>
               </details>
             </fieldset>
+
+            {anyConnect && (
+              <div className="mt-5 space-y-3 border-t pt-5">
+                <button type="button" className="flex w-full items-center gap-2 text-sm font-medium hover:text-primary" onClick={() => onViewChange('routing')}>
+                  <Route size={17} className="text-muted-foreground" />
+                  <span className="shrink-0">Split tunneling</span>
+                  <span className="ml-auto truncate text-muted-foreground">
+                    {split ? server?.name || 'Select a profile' : 'Off'}
+                  </span>
+                  <ChevronRight size={17} className="shrink-0 text-muted-foreground" />
+                </button>
+                {split && server?.needsPassword && (
+                  <fieldset disabled={locked} className="grid min-w-0 grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <Label htmlFor="ovpn-user">OpenVPN username</Label>
+                      <Input id="ovpn-user" value={openvpnUser} autoComplete="off" onChange={e => setOpenvpnUser(e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="ovpn-password">OpenVPN password</Label>
+                      <Input type="password" id="ovpn-password" autoComplete="off" value={openvpnPassword} onChange={e => setOpenvpnPassword(e.target.value)} />
+                    </div>
+                  </fieldset>
+                )}
+              </div>
+            )}
           </form>
         </CardContent>
       </Card>
@@ -272,7 +344,7 @@ function ConnectionForm({
             {!locked ? (
               <Button type="submit" form="connection" size="lg" className="mt-5 w-full font-semibold"
                 disabled={!openConnectInstalled}>
-                <Power size={18} />Connect
+                <Power size={18} />{split ? 'Connect both' : 'Connect'}
               </Button>
             ) : (
               <Button type="button" variant="outline" size="lg" onClick={onDisconnect} disabled={connectionStarting}
