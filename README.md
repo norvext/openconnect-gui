@@ -1,6 +1,6 @@
 # OpenConnect VPN GUI
 
-A macOS desktop app for connecting to VPNs with [OpenConnect](https://www.infradead.org/openconnect/). It wraps the `openconnect` command line client in a window with saved profiles, live logs, route diagnostics and a process list. Built with Electron, React and shadcn/ui.
+A macOS desktop app for connecting to VPNs with [OpenConnect](https://www.infradead.org/openconnect/) or [Mihomo](https://github.com/MetaCubeX/mihomo). It includes a profile gallery, live logs, route diagnostics and a process list. Built with Electron, React and shadcn/ui.
 
 ## Screenshots
 
@@ -8,8 +8,8 @@ A macOS desktop app for connecting to VPNs with [OpenConnect](https://www.infrad
 ![Startup checks](screenshots/startup.png)
 
 ### Connection
-![Connection Tab](screenshots/openconnect-vpn-1.png)
-VPN settings are on the left. The status, connection button and recent activity are on the right.
+![VPN profile gallery](screenshots/profiles.png)
+Each tile shows the server, protocol and available actions. The active profile also appears in the header.
 
 ### Process monitor
 ![Process Monitor](screenshots/openconnect-vpn-2.png)
@@ -19,7 +19,8 @@ Running OpenConnect processes, with a Kill button that asks for your sudo passwo
 
 - Connects with a username and password over seven protocols: AnyConnect (Cisco), Juniper Network Connect, GlobalProtect (Palo Alto), Pulse Connect Secure, F5 Big-IP, Fortinet and Array Networks.
 - Supports manually entered 2FA codes for Cisco AnyConnect.
-- Saves connection profiles and fills the form from them.
+- Connects to an OpenVPN server through Mihomo, independently or alongside AnyConnect.
+- Manages saved connection profiles in a searchable gallery.
 - Shows your public IP before and after connecting (looked up from ipify.org).
 - Shows connection events and streams OpenConnect output for password-only connections. The Connection tab shows the last 10 log entries.
 - Flags network routes left over from a previous network, a common cause of failed connections after switching networks, and deletes them.
@@ -31,13 +32,13 @@ Running OpenConnect processes, with a Kill button that asks for your sudo passwo
 
 1. Download the `.dmg` from [Releases](https://github.com/jadedm/openconnect-gui/releases). The published build is for Apple Silicon; on an Intel Mac, build it yourself ([CONTRIBUTING.md](CONTRIBUTING.md#build-the-dmg)).
 2. Open it and drag "OpenConnect VPN" into Applications.
-3. Install OpenConnect if you do not have it:
+3. For AnyConnect and other OpenConnect protocols, install OpenConnect if needed.
 
    ```bash
    brew install openconnect
    ```
 
-`expect` ships with macOS. Your account needs to be an administrator, because OpenConnect runs under `sudo`.
+For OpenVPN alone, install Mihomo 1.19.35 or later with `brew install mihomo`. Leave its background service off. OpenConnect uses `expect`, which ships with macOS. Both clients require administrator privileges to set up a tunnel.
 
 ### First launch
 
@@ -55,7 +56,7 @@ Use the sidebar to switch between Connection, Routing, Logs, Diagnostics and Pro
 
 ### Connect
 
-1. Open **Connection** and enter the following settings.
+1. Open **Connection** → **New profile** and enter the following settings.
    - Server URL, for example `https://vpn.example.com:443`
    - Username and password
    - Protocol (defaults to AnyConnect)
@@ -67,15 +68,25 @@ Use the sidebar to switch between Connection, Routing, Logs, Diagnostics and Pro
 
 ### Profiles
 
-Enter a profile name and click Save Profile. Pick a saved profile from the dropdown to fill the form, or click the trash icon next to it to delete it.
+Choose **New profile**, enter a name and settings, then click **Save profile**. Use **Connect** for a one-time connection without saving. Search by name, server or protocol. Click the pencil to edit or rename a profile. The trash button in the editor removes the profile after confirmation.
 
-Profiles are stored in plaintext, password included. To keep the password out of the file, leave the password field empty before saving and type it in each time you connect.
+Click **Connect** on a tile to start a session. **Switch** asks for confirmation and waits for the current session to end before connecting to another profile. Disconnect before editing the active profile.
+
+OpenConnect profiles are stored in plaintext, password included. To keep the password out of the file, leave the password field empty before saving and type it in each time you connect.
+
+### OpenVPN through Mihomo
+
+1. Choose **New profile** → **Protocol** → **OpenVPN** → **Import .ovpn**. Use a trusted file with one remote server and embedded keys. The file requirements below apply to both OpenVPN modes.
+2. Check the profile name and server, then click **Save profile**. Keep the file in place. If it changes, use **Replace .ovpn** to import it again.
+3. Click **Connect** on the tile. Enter OpenVPN credentials if requested and approve the macOS administrator prompt. The app stores the file reference and checksum. It does not copy private keys or save the OpenVPN password.
+
+Mihomo routes captured IPv4 traffic through the selected server and rejects captured IPv6. The app waits for the TUN adapter and an HTTPS check through OpenVPN before showing **Connected**. There is no system kill switch. Ordinary routing can resume when Mihomo stops.
 
 ### Split tunneling with Mihomo
 
 One AnyConnect connection can share a session with a selected OpenVPN exit. If the app does not include [Mihomo](https://github.com/MetaCubeX/mihomo/releases), install it with `brew install mihomo` (1.19.35 or later). Leave its background service off. Split mode uses the native AnyConnect authentication helper for both password and 2FA sign-in.
 
-1. In **Connection**, select or fill in the Cisco AnyConnect profile.
+1. In **Connection**, create or edit a Cisco AnyConnect profile and click **Split tunneling**.
 2. In **Routing**, import one or more trusted `.ovpn` files and select a server. Import enables **Use Mihomo**. For HideMyName, choose the download with keys embedded in each file.
 3. Enter one rule per line. An exact name takes priority over a suffix, then the most specific suffix wins. IPv4 rules follow the domain rules.
 
@@ -85,7 +96,7 @@ One AnyConnect connection can share a session with a selected OpenVPN exit. If t
    | Direct connection | `public.corp.example` | Wi-Fi or Ethernet |
    | All other internet traffic | No rule needed | Selected OpenVPN server |
 
-4. Return to **Connection**. Use **Save Profile** to keep the rules, file paths, checksums and selection. Keep the files in place. If a file changes, import it again. The app does not copy the OpenVPN keys or save the separate OpenVPN password.
+4. Return to **Connection**. Use **Save profile** to keep the rules, file paths, checksums and selection. Keep the files in place. If a file changes, import it again. The app does not copy the OpenVPN keys or save the separate OpenVPN password.
 5. Enter OpenVPN credentials if requested and click **Connect both**. To switch servers, disconnect, choose another profile in **Routing** and reconnect. Turn **Use Mihomo** off to restore the normal single-VPN flow.
 
 Use a single `remote`, `dev tun`, TCP or UDP, inline `<ca>`, and either inline `<cert>` and `<key>` or `auth-user-pass`. The importer accepts a subset of OpenVPN settings, including embedded TLS keys. It rejects external key files, scripts, plugins and unsupported verification options. Provider routes and DNS settings do not override the rules.
@@ -148,7 +159,7 @@ The app has open security issues, including one that shows your passwords in the
 
 ## Limitations
 
-- macOS only. The connection flow depends on `expect` and `sudo`.
+- macOS only. OpenConnect password sign-in uses `expect`. Both tunnel engines use `sudo`.
 - The published build is unsigned, so the first launch needs the step above.
 - Manual 2FA is available for AnyConnect. Browser sign-in, push approval, and [certificate login](https://github.com/jadedm/openconnect-gui/discussions/15) are outside the supported sign-in flows.
 - Reconnect is limited to what OpenConnect does itself: it retries a dropped connection for 60 seconds. After that you reconnect by hand ([idea](https://github.com/jadedm/openconnect-gui/discussions/17)).

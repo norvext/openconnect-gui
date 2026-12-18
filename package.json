@@ -1,6 +1,6 @@
 {
   "name": "openconnect-gui",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "OpenConnect VPN GUI application for macOS",
   "main": "main.js",
   "scripts": {
@@ -15,6 +15,7 @@
     "package": "npm run build && electron-builder",
     "test:expect": "bash test/vpn-connect.test.sh",
     "test:splash": "electron test/splash.js",
+    "test:profiles": "electron test/profiles.js",
     "test:routing": "node --test test/*.test.js"
   },
   "keywords": [

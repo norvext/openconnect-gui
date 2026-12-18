@@ -28,6 +28,9 @@ function App() {
   const [runningProcessesCount, setRunningProcessesCount] = useState(0);
   const [initialAuthConfig, setInitialAuthConfig] = useState(null);
   const [vpnAuthentication, setVpnAuthentication] = useState(null);
+  const [activeProfile, setActiveProfile] = useState(null);
+  const [stopping, setStopping] = useState(false);
+  const [pending, setPending] = useState(null);
   const [connectionStarting, setConnectionStarting] = useState(false);
 
   useEffect(() => {
@@ -40,8 +43,7 @@ function App() {
       if (installed) {
         addLog('OpenConnect is available', 'success');
       } else {
-        showAlert('OpenConnect is not installed. Please install it first (brew install openconnect)', 'error');
-        addLog('OpenConnect not found. Install with: brew install openconnect', 'error');
+        addLog('OpenConnect is unavailable. OpenVPN profiles use Mihomo.');
       }
 
       // Load saved profiles
@@ -57,6 +59,7 @@ function App() {
     // Setup IPC listeners
     window.electronAPI.onStatusChanged((status) => {
       setCurrentStatus(status);
+      if (status === 'disconnected') setActiveProfile(null);
       if (status === 'connected' || status === 'disconnected') {
         setVpnAuthentication(null);
       }
@@ -119,8 +122,11 @@ function App() {
     setAlert((prev) => ({ ...prev, show: false }));
   };
 
-  const startConnection = (config) => {
+  const startConnection = ({ config, profile }) => {
+    setActiveProfile(profile);
+    setCurrentServerUrl(config.server);
     const reportFailure = (message) => {
+      setActiveProfile(null);
       showAlert(message, 'error');
       addLog(message, 'error');
     };
@@ -139,18 +145,22 @@ function App() {
       .finally(() => setConnectionStarting(false));
   };
 
-  const handleConnect = (config) => {
-    if (config.authenticationMethod === '2fa') {
-      setInitialAuthConfig(config);
-    } else {
-      startConnection(config);
-    }
+  const handleConnect = (config, profile) => {
+    const request = { config, profile };
+    if (config.authenticationMethod === '2fa') setInitialAuthConfig(request);
+    else connectOrSwitch(request);
+  };
+
+  const connectOrSwitch = request => {
+    if (currentStatus === 'connected' || currentStatus === 'reconnecting') handleDisconnect(request);
+    else startConnection(request);
   };
 
   const replyToInitialRequest = (action, value) => {
     setInitialAuthConfig(null);
     if (action === 'code') {
-      startConnection({ ...initialAuthConfig, code: value });
+      const { config, profile } = initialAuthConfig;
+      connectOrSwitch({ config: { ...config, code: value }, profile });
     }
     return { success: true };
   };
@@ -160,18 +170,40 @@ function App() {
     return window.electronAPI.respondVpnAuthentication({ attemptId, requestId, action, value });
   };
 
-  const handleDisconnect = async () => {
+  const handleDisconnect = async (next = null) => {
+    setStopping(true);
     const canceling = currentStatus === 'connecting';
     addLog(canceling ? 'Canceling sign-in...' : 'Disconnecting...', 'info');
     try {
       const result = await window.electronAPI.disconnectVPN();
-      if (!result.success) {
+      if (result.success) {
+        setPending({ next });
+      } else {
+        setStopping(false);
         showAlert(`${canceling ? 'Cancellation' : 'Disconnect'} failed: ${result.error}`, 'error');
       }
     } catch {
+      setStopping(false);
       showAlert('Could not stop the VPN connection.', 'error');
     }
   };
+
+  // A successful disconnect request only signals the process. Wait for its exit.
+  useEffect(() => {
+    if (!pending) return;
+    if (currentStatus === 'disconnected') {
+      setPending(null);
+      setStopping(false);
+      if (pending.next) startConnection(pending.next);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPending(null);
+      setStopping(false);
+      showAlert('Timed out waiting for the VPN to disconnect.', 'error');
+    }, 15000);
+    return () => clearTimeout(timer);
+  }, [pending, currentStatus]);
 
   const fetchIpAddress = async () => {
     ipRequest.current?.abort();
@@ -223,8 +255,14 @@ function App() {
 
       <main ref={content} className="min-w-0 flex-1 overflow-auto">
         <div className="mx-auto max-w-[1160px] px-5 pb-7 lg:px-7 xl:px-10">
-          <header className="drag-region flex h-24 items-center justify-between gap-4 pt-4">
-            <h1 className="text-[28px] font-bold tracking-tight">{views[currentView].label}</h1>
+          <header className="drag-region mb-5 flex h-16 items-center justify-between gap-4 border-b">
+            {currentView === 'connection' ? (
+              <div role="status" className="flex min-w-0 items-center gap-2 text-[13px] font-medium">
+                <span className={`h-2 w-2 shrink-0 rounded-full ring-4 ${status === 'connected' ? 'bg-emerald-500 ring-emerald-100' : 'bg-slate-400 ring-slate-200'}`} />
+                <span className="capitalize">{stopping ? 'Disconnecting' : status}</span>
+                {status !== 'disconnected' && activeProfile && <span className="truncate text-muted-foreground">· {activeProfile.name}</span>}
+              </div>
+            ) : <h1 className="text-[28px] font-bold tracking-tight">{views[currentView].label}</h1>}
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               {currentView !== 'connection' && (
                 <span role="status" className="mr-2 border-r pr-4 font-medium capitalize">{status}</span>
@@ -242,7 +280,8 @@ function App() {
           </header>
           <div hidden={!['connection', 'routing'].includes(currentView)}>
             <ConnectionForm
-              routingView={currentView === 'routing'}
+              currentView={currentView}
+              activeProfile={status === 'disconnected' ? null : activeProfile}
               onViewChange={setCurrentView}
               profiles={profiles}
               status={status}
@@ -250,10 +289,9 @@ function App() {
               showAlert={showAlert}
               addLog={addLog}
               saveProfiles={saveProfiles}
-              onServerChange={setCurrentServerUrl}
               onConnect={handleConnect}
-              onDisconnect={handleDisconnect}
-              connectionStarting={connectionStarting}
+              onDisconnect={() => handleDisconnect()}
+              connectionStarting={connectionStarting || stopping}
             >
               <BasicLogs logs={logs} onViewAllLogs={() => setCurrentView('logs')} />
             </ConnectionForm>

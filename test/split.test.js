@@ -8,6 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 // Test the actual stdin handoff and process supervision. Only temporary stubs may be launched.
 async function session(t, mode) {
+  const standalone = mode.startsWith('openvpn');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'split-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'bin'));
@@ -46,6 +47,7 @@ async function session(t, mode) {
     cat > "$FAKE/input.json"
     echo "$$" > "$FAKE/mi.pid"
     echo '[TUN] Tun adapter listening at: utun8'
+    if [ "$MODE" = openvpn-fail ]; then echo "Health Checked, proxy: OPENVPN, alive: false"; fi
     if [ "$MODE" = fail ]; then exit 1; fi
     sleep 0.08
     echo 'Health Checked, proxy: OPENVPN, url: https://1.1.1.1/cdn-cgi/trace, alive: true, delay: 30 ms'
@@ -58,26 +60,36 @@ async function session(t, mode) {
       args = args.slice(args.indexOf('--') + 1);
       file = args.shift();
       assert.ok(['/bin/bash', '/bin/sh'].includes(file));
-      assert.ok(args.includes(fs.realpathSync(oc)) && args.includes(mihomo));
+      assert.equal(args.includes(fs.realpathSync(oc)), !standalone);
+      assert.ok(args.includes(mihomo));
       assert.doesNotMatch(args.join(' '), /test-cookie|dummy-password|private-key/);
       const script = args.indexOf('--script') + 1;
-      assert.ok(script);
-      args[script] = args[script].replaceAll('/sbin/', '"$FAKE/bin/"');
-      assert.doesNotMatch(args[script], /\/sbin\//);
-    } else assert.equal(file, helper);
+      if (standalone) assert.equal(script, 0);
+      else {
+        assert.ok(script);
+        args[script] = args[script].replaceAll('/sbin/', '"$FAKE/bin/"');
+        assert.doesNotMatch(args[script], /\/sbin\//);
+      }
+    } else {
+      assert.ok(!standalone);
+      assert.equal(file, helper);
+    }
     return spawn(file, args, { ...opts, env: { PATH: '/usr/bin:/bin', MODE: mode, FAKE: dir } });
   });
   delete require.cache[require.resolve('../anyconnect')];
   const { AnyConnectAttempt } = require('../anyconnect');
   const attempt = new AnyConnectAttempt(() => {});
   let connected = false;
-  const running = attempt.run(helper, {
+  const onConnected = () => { connected = true; };
+  const running = standalone ? attempt.runOpenVPN({
+    executable: mihomo, openvpn: { key: 'private-key', password: 'dummy-password' }
+  }, async () => 'admin', onConnected) : attempt.run(helper, {
     executables: [oc], server: 'https://corp.example', authgroup: '', serverCert: '',
     username: 'user', password: 'dummy-password', code: mode === 'password' ? '' : '123456',
     passwordOnly: mode === 'password',
     routing: { executable: mihomo, routes: { cisco: '*.corp.example', direct: 'bank.example' },
       openvpn: { key: 'private-key' } }
-  }, async () => 'admin', 'vpnc-script', () => { connected = true; });
+  }, async () => 'admin', 'vpnc-script', onConnected);
   running.catch(() => {});
   t.after(async () => { attempt.cancel(); await running.catch(() => {}); });
   const timeout = setTimeout(() => attempt.cancel(), 3500);
@@ -116,4 +128,41 @@ test('unexpected Cisco exit does not leave Mihomo running', async t => {
   process.kill(Number(s.read('oc.pid')), 'SIGTERM');
   await assert.rejects(s.running, /disconnected/);
   assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('standalone OpenVPN runs only Mihomo, sends secrets via stdin and stops on cancel', async t => {
+  const s = await session(t, 'openvpn');
+  for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
+  assert.equal(s.connected(), true);
+  const config = JSON.parse(s.read('input.json'));
+  assert.deepEqual(config.proxies.map(p => p.name), ['OPENVPN']);
+  assert.equal(config.proxies[0].key, 'private-key');
+  assert.equal(config.proxies[0].password, 'dummy-password');
+  assert.equal(config.tun['auto-detect-interface'], true);
+  assert.deepEqual(config.rules, ['IP-CIDR6,::/0,REJECT,no-resolve', 'MATCH,OPENVPN']);
+  assert.ok(config.dns.nameserver.every(server => server.endsWith('#OPENVPN')));
+  s.attempt.cancel();
+  await s.running;
+  assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('standalone OpenVPN never reports Connected for a failed exit check', async t => {
+  const s = await session(t, 'openvpn-fail');
+  await assert.rejects(s.running, /OpenVPN connection failed/);
+  assert.equal(s.connected(), false);
+  assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('cancelling during the administrator prompt discards the OpenVPN profile', async t => {
+  t.mock.method(cp, 'spawn', () => assert.fail('Unexpected process launch'));
+  delete require.cache[require.resolve('../anyconnect')];
+  const { AnyConnectAttempt } = require('../anyconnect');
+  const attempt = new AnyConnectAttempt(() => {});
+  const routing = { openvpn: { key: 'private-key' } };
+  await attempt.runOpenVPN(routing, async signal => {
+    attempt.cancel();
+    assert.equal(signal.aborted, true);
+    return 'admin';
+  }, assert.fail);
+  assert.equal(routing.openvpn, null);
 });

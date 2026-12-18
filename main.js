@@ -3,7 +3,7 @@ const { spawn, spawnSync, exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { AnyConnectAttempt, validField } = require('./anyconnect');
-const { importProfile, prepareRouting, supportedMihomo } = require('./routing');
+const { importProfile, prepareOpenVPN, prepareRouting, supportedMihomo } = require('./routing');
 
 let mainWindow;
 let splashWindow;
@@ -59,11 +59,15 @@ async function performSystemChecks() {
     warnings.push(`Cannot access the profiles folder. ${error.message}`);
   }
 
-  if (!(await checkOpenConnect()).installed) {
-    return { error: 'Install OpenConnect to connect to a VPN.', install: true };
-  }
-  if (!(await checkExpect()).installed) {
-    return { error: 'Expect is missing. Run “brew install expect” in Terminal, then try again.' };
+  const installed = (await checkOpenConnect()).installed;
+  if (!installed || !(await checkExpect()).installed) {
+    try {
+      getMihomoPath();
+      warnings.push('Only OpenVPN is available. Other protocols require OpenConnect and Expect.');
+    } catch {
+      if (!installed) return { error: 'Install OpenConnect or Mihomo 1.19.35+ for OpenVPN.', install: true };
+      return { error: 'Expect is missing. Run “brew install expect” in Terminal, then try again.' };
+    }
   }
   if (!(await checkSudoAccess()).available) {
     warnings.push('Connecting requires administrator privileges. You may need help from an administrator.');
@@ -323,12 +327,12 @@ function updateTrayMenu() {
   tray.setToolTip(`OpenConnect VPN - ${connectionStatus}`);
 }
 
-ipcMain.handle('import-openvpn', async event => {
+ipcMain.handle('import-openvpn', async (event, multiple = true) => {
   if (event.sender !== mainWindow?.webContents) return { error: 'Request denied.' };
   try {
     const { filePaths } = await dialog.showOpenDialog(mainWindow, {
-      title: 'Select OpenVPN profiles with embedded keys',
-      properties: ['openFile', 'multiSelections'],
+      title: 'Select OpenVPN configuration with embedded keys',
+      properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
       filters: [{ name: 'OpenVPN', extensions: ['ovpn'] }]
     });
     return { profiles: filePaths.map(importProfile) };
@@ -337,44 +341,57 @@ ipcMain.handle('import-openvpn', async event => {
   }
 });
 
-function startAnyConnect(event, config) {
-  if (event.sender !== mainWindow?.webContents) return { success: false, error: 'Request denied.' };
+function getMihomoPath() {
+  const locations = ['/opt/homebrew/bin/mihomo', '/usr/local/bin/mihomo'];
+  if (app.isPackaged) locations.unshift(path.join(process.resourcesPath, 'mihomo'));
+  const executable = locations.find(file => fs.existsSync(file));
+  if (!executable) throw new Error('OpenVPN requires Mihomo. Run brew install mihomo.');
+  const version = spawnSync(executable, ['-v'], { encoding: 'utf8', timeout: 2500 });
+  if (version.status !== 0 || !supportedMihomo(version.stdout)) {
+    throw new Error('OpenVPN requires Mihomo 1.19.35 or later. Check your installation.');
+  }
+  return executable;
+}
+
+function anyConnectSettings(config) {
   const { server, username, password, code = '', authgroup = '', serverCert = '' } = config;
   const passwordOnly = Boolean(config.routing) && config.authenticationMethod === 'password';
   if (![server, username, password, code, authgroup, serverCert].every(validField) ||
       !username.trim() || !password || (!passwordOnly && !code.trim())) {
-    return { success: false, error: 'Check the server, username and sign-in details.' };
+    throw new Error('Check the server, username and sign-in details.');
   }
   let url;
   try {
     url = new URL(server.includes('://') ? server : `https://${server}`);
     if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error();
   } catch {
-    return { success: false, error: 'Enter a valid HTTPS VPN gateway address.' };
+    throw new Error('Enter a valid HTTPS VPN gateway address.');
   }
+  return { server: url.href, username: username.trim(), password, code, authgroup, serverCert, passwordOnly };
+}
 
-  let routing;
-  if (config.routing) {
-    const locations = ['/opt/homebrew/bin/mihomo', '/usr/local/bin/mihomo'];
-    if (app.isPackaged) locations.unshift(path.join(process.resourcesPath, 'mihomo'));
-    const executable = locations.find(file => fs.existsSync(file));
-    if (!executable) return { success: false, error: 'Split tunneling requires Mihomo. Run brew install mihomo.' };
-    const version = spawnSync(executable, ['-v'], { encoding: 'utf8', timeout: 2500 });
-    if (version.status !== 0 || !supportedMihomo(version.stdout)) {
-      return { success: false, error: 'Split tunneling requires Mihomo 1.19.35 or later. Check your installation.' };
+function onOpenVPNHealth(healthy) {
+  const status = healthy ? 'connected' : 'reconnecting';
+  if (connectionStatus === status) return;
+  updateStatus(status);
+  sendLog(healthy ? 'OpenVPN is reachable again.' : 'OpenVPN is unavailable. Retrying through the selected profile.', healthy ? 'info' : 'error');
+}
+
+function startManagedConnection(sender, config) {
+  const standalone = config.protocol === 'openvpn';
+  let settings;
+  try {
+    settings = standalone ? {} : anyConnectSettings(config);
+    if (standalone || config.routing) {
+      const executable = getMihomoPath();
+      const routing = standalone
+        ? prepareOpenVPN({ profile: config.openvpn, username: config.username, password: config.password })
+        : prepareRouting(config.routing);
+      settings.routing = { ...routing, executable, onHealth: onOpenVPNHealth };
     }
-    try {
-      routing = { ...prepareRouting(config.routing), executable, onHealth: healthy => {
-        const status = healthy ? 'connected' : 'reconnecting';
-        if (connectionStatus === status) return;
-        updateStatus(status);
-        sendLog(healthy ? 'OpenVPN is reachable again.' : 'OpenVPN is unavailable. Retrying through the selected profile.', healthy ? 'info' : 'error');
-      } };
-    } catch (error) {
-      return { success: false, error: error.message };
-    }
+  } catch (error) {
+    return { success: false, error: error.message };
   }
-  const sender = event.sender;
   const attempt = new AnyConnectAttempt(payload => {
     if (!sender.isDestroyed() && anyConnectAttempt === attempt) sender.send('vpn-authentication', payload);
   });
@@ -382,19 +399,24 @@ function startAnyConnect(event, config) {
   anyConnectAttempt = attempt;
   sender.once('destroyed', cancel);
   updateStatus('connecting');
-  const helper = app.isPackaged
-    ? path.join(process.resourcesPath, 'anyconnect-auth')
-    : path.join(__dirname, 'dist', 'native', process.arch, 'anyconnect-auth');
-  const settings = { server: url.href, username: username.trim(), password, code, authgroup, serverCert, routing, passwordOnly };
-
   void (async () => {
     try {
+      if (standalone) {
+        await attempt.runOpenVPN(settings.routing, promptForSudoPassword, () => {
+          updateStatus('connected');
+          sendLog('OpenVPN connected through Mihomo.');
+        });
+        return;
+      }
+      const helper = app.isPackaged
+        ? path.join(process.resourcesPath, 'anyconnect-auth')
+        : path.join(__dirname, 'dist', 'native', process.arch, 'anyconnect-auth');
       const executable = await getOpenConnectPath();
       if (!attempt.signal.aborted) {
         settings.executables = [...new Set([...openConnectLocations(true).filter(file => fs.existsSync(file)), executable])];
         await attempt.run(helper, settings, promptForSudoPassword, getVpncScriptPath(), () => {
           updateStatus('connected');
-          sendLog(routing ? 'Split tunneling active. Cisco and OpenVPN are connected.' : 'Connection established successfully!', 'info');
+          sendLog(settings.routing ? 'Split tunneling active. Cisco and OpenVPN are connected.' : 'Connection established successfully!', 'info');
         });
       }
     } catch (error) {
@@ -421,14 +443,16 @@ ipcMain.handle('respond-vpn-authentication', (event, response) => {
 
 // Handle VPN connection
 ipcMain.handle('connect-vpn', async (event, config) => {
+  if (event.sender !== mainWindow?.webContents || !config) return { success: false, error: 'Request denied.' };
   if (openconnectProcess || anyConnectAttempt || passwordConnectionStarting) {
     return { success: false, error: 'Already connected or connecting' };
   }
+  if (config.protocol === 'openvpn') return startManagedConnection(event.sender, config);
   if (config.authenticationMethod === '2fa' || config.routing) {
     if ((config.protocol || 'anyconnect') !== 'anyconnect') {
       return { success: false, error: 'Split tunneling and manual 2FA require Cisco AnyConnect.' };
     }
-    return startAnyConnect(event, config);
+    return startManagedConnection(event.sender, config);
   }
 
   passwordConnectionStarting = true;
@@ -568,11 +592,13 @@ ipcMain.handle('connect-vpn', async (event, config) => {
 
     // Handle process exit
     sudoProcess.on('close', (code) => {
+      if (openconnectProcess !== sudoProcess) return;
       const exitTime = new Date().toLocaleTimeString();
       sendLog(`[DEBUG] OpenConnect process exited with code ${code} at ${exitTime}`);
 
       openconnectProcess = null;
       updateStatus('disconnected');
+      if (sudoProcess.killed) return;
 
       if (code !== 0 && code !== null) {
         let errorMessage = `Connection closed with exit code ${code}`;
@@ -605,6 +631,7 @@ ipcMain.handle('connect-vpn', async (event, config) => {
     });
 
     sudoProcess.on('error', (error) => {
+      if (openconnectProcess !== sudoProcess) return;
       sendLog(`Error: ${error.message}`, 'error');
       openconnectProcess = null;
       updateStatus('disconnected');
@@ -651,8 +678,6 @@ function disconnectVPN() {
       if (openconnectProcess === processToStop) {
         sendLog('Force killing OpenConnect process...');
         openconnectProcess.kill('SIGKILL');
-        openconnectProcess = null;
-        updateStatus('disconnected');
       }
     }, 5000);
 
@@ -691,7 +716,8 @@ ipcMain.handle('load-profiles', async () => {
 
 // Check if openconnect is installed
 ipcMain.handle('check-openconnect', async () => {
-  return checkOpenConnect();
+  const result = await checkOpenConnect();
+  return result.installed && !(await checkExpect()).installed ? { installed: false } : result;
 });
 
 // Check for running openconnect processes

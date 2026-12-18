@@ -41,8 +41,10 @@ test('Mihomo validates the full config and routes real CONNECTs to three loopbac
     tun: 'utun7', uplink: 'en0', gateway: '192.0.2.1', dns: ['10.20.0.1']
   });
   const env = { HOME: dir, PATH: '/usr/bin:/bin' };
-  const check = spawnSync(binary, ['-t', '-d', dir, '-f', '-'], { env, input: JSON.stringify(config), encoding: 'utf8' });
-  assert.equal(check.status, 0, check.stderr + check.stdout);
+  for (const settings of [config, buildConfig(null, { ...vpn, username: 'fake', password: 'fake' })]) {
+    const check = spawnSync(binary, ['-t', '-d', dir, '-f', '-'], { env, input: JSON.stringify(settings), encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr + check.stdout);
+  }
 
   // Only the parser sees TUN settings. Live traffic is strictly loopback to fake HTTP proxies.
   const reservation = net.createServer();

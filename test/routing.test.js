@@ -102,7 +102,7 @@ test('health monitoring uses only the selected tunnel and IPv6 cannot silently f
 });
 
 test('the profile picker returns references only and changes require re-import before sending credentials', t => {
-  const { importProfile, prepareRouting } = require('../routing');
+  const { importProfile, prepareRouting, prepareOpenVPN } = require('../routing');
   const fs = require('node:fs');
   const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'ovpn-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -111,11 +111,13 @@ test('the profile picker returns references only and changes require re-import b
   const selected = importProfile(file);
   assert.equal(selected.name, 'Germany');
   assert.equal(selected.needsPassword, true);
-  assert.doesNotMatch(JSON.stringify(selected), /CERTIFICATE|de\.example/);
+  assert.equal(selected.server, 'de.example');
+  assert.doesNotMatch(JSON.stringify(selected), /CERTIFICATE/);
   const input = { ...routes, profile: selected, username: 'test-user', password: 'test-password' };
   assert.throws(() => prepareRouting({ ...input, password: '' }), /password/);
   assert.equal(prepareRouting(input).openvpn.username, 'test-user');
   assert.equal(prepareRouting(input).openvpn.server, 'de.example');
+  assert.deepEqual(prepareOpenVPN(input).openvpn, prepareRouting(input).openvpn);
   fs.writeFileSync(file, profile.replace('de.example', 'other.example'));
   assert.throws(() => prepareRouting(input), /changed/);
   assert.throws(() => importProfile(dir), /ovpn/);

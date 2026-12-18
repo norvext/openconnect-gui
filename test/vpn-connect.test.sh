@@ -9,7 +9,7 @@ set -u
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 script="$repo/vpn-connect.exp"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d)" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/bin"

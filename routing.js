@@ -45,13 +45,14 @@ function parseRules(routes) {
     (typeA === 'DOMAIN-SUFFIX' ? b.split('.').length - a.split('.').length : 0));
 }
 
-function buildConfig(routes, openvpn, { tun, uplink, gateway, dns }) {
-  if (!/^utun\d+$/.test(tun) || !/^en\d+$/.test(uplink) || !isIPv4(gateway)) {
+function buildConfig(routes, openvpn, network) {
+  const { tun, uplink, gateway, dns } = network || {};
+  if (network && (!/^utun\d+$/.test(tun) || !/^en\d+$/.test(uplink) || !isIPv4(gateway))) {
     throw new Error('Split tunneling requires a Cisco IPv4 gateway and a Wi-Fi or Ethernet interface.');
   }
-  const rules = parseRules(routes);
+  const rules = network ? parseRules(routes) : [];
   const policy = Object.create(null);
-  const bypass = ['udp://1.1.1.1#BYPASS'];
+  const bypass = [network ? 'udp://1.1.1.1#BYPASS' : 'udp://1.1.1.1#DIRECT'];
   for (const [type, domain, target] of rules) {
     if (type === 'IP-CIDR') continue;
     if (target === 'CISCO' && (!dns.length || !dns.every(isIPv4))) {
@@ -66,8 +67,8 @@ function buildConfig(routes, openvpn, { tun, uplink, gateway, dns }) {
     'interface-name': uplink,
     ipv6: true,
     tun: {
-      enable: true, stack: 'system', 'auto-route': true, 'auto-detect-interface': false,
-      'route-exclude-address': [gateway + '/32'],
+      enable: true, stack: 'system', 'auto-route': true, 'auto-detect-interface': !network,
+      'route-exclude-address': network ? [gateway + '/32'] : [],
       'dns-mode': 'native', 'dns-hijack': ['any:53', 'tcp://any:53']
     },
     dns: {
@@ -77,8 +78,10 @@ function buildConfig(routes, openvpn, { tun, uplink, gateway, dns }) {
       nameserver: ['udp://1.1.1.1#OPENVPN', 'udp://9.9.9.9#OPENVPN']
     },
     proxies: [
-      { name: 'CISCO', type: 'direct', 'interface-name': tun },
-      { name: 'BYPASS', type: 'direct', 'interface-name': uplink },
+      ...(network ? [
+        { name: 'CISCO', type: 'direct', 'interface-name': tun },
+        { name: 'BYPASS', type: 'direct', 'interface-name': uplink }
+      ] : []),
       { ...openvpn, name: 'OPENVPN', type: 'openvpn', 'interface-name': uplink, 'ip-version': 'ipv4', udp: true }
     ],
     // Mihomo connects OpenVPN lazily. Exercise the actual exit before reporting Connected.
@@ -181,12 +184,10 @@ function readProfile(file) {
 
 function importProfile(file) {
   const { hash, options } = readProfile(file);
-  return { file, hash, name: path.parse(file).name, needsPassword: options.needsPassword };
+  return { file, hash, name: path.parse(file).name, server: options.server, needsPassword: options.needsPassword };
 }
 
-function prepareRouting({ profile, username, password, cisco, direct }) {
-  const routes = { cisco, direct };
-  parseRules(routes);
+function prepareOpenVPN({ profile, username, password }) {
   const { hash, options } = readProfile(profile?.file);
   if (hash !== profile.hash) throw new Error('The OpenVPN file has changed. Import it again.');
   const { needsPassword, ...openvpn } = options;
@@ -196,7 +197,13 @@ function prepareRouting({ profile, username, password, cisco, direct }) {
     }
     Object.assign(openvpn, { username, password });
   }
-  return { routes, openvpn };
+  return { openvpn };
+}
+
+function prepareRouting(input) {
+  const routes = { cisco: input.cisco, direct: input.direct };
+  parseRules(routes);
+  return { routes, ...prepareOpenVPN(input) };
 }
 
 // This replaces vpnc-script for split sessions. The scoped route belongs to
@@ -228,7 +235,7 @@ const routingWatcher = `
   trap 'exit 0' TERM INT HUP
   if IFS= read -r config <&3; then
     umask 077
-    dir=$(/usr/bin/mktemp -d /tmp/ocgui.XXXXXXXX) || { kill -TERM "$vpn"; exit 1; }
+    dir=$(/usr/bin/mktemp -d /tmp/ocgui.XXXXXXXX) || { if [ -n "$vpn" ]; then kill -TERM "$vpn"; fi; exit 1; }
     printf '%s\\n' "$config" | "$router" -d "$dir" -f - 3<&- &
     mi=$!
     unset config
@@ -245,4 +252,4 @@ const routingWatcher = `
   fi
 `;
 
-module.exports = { buildConfig, parseOpenVPN, importProfile, prepareRouting, supportedMihomo, networkScript, routingWatcher };
+module.exports = { buildConfig, parseOpenVPN, importProfile, prepareOpenVPN, prepareRouting, supportedMihomo, networkScript, routingWatcher };
