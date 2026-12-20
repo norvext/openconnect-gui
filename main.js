@@ -343,7 +343,12 @@ ipcMain.handle('import-openvpn', async (event, multiple = true) => {
 
 function getMihomoPath() {
   const locations = ['/opt/homebrew/bin/mihomo', '/usr/local/bin/mihomo'];
-  if (app.isPackaged) locations.unshift(path.join(process.resourcesPath, 'mihomo'));
+  if (app.isPackaged) {
+    locations.unshift(path.join(process.resourcesPath, 'mihomo'));
+  } else {
+    const output = process.arch === 'arm64' ? 'mac-arm64' : 'mac';
+    locations.push(path.join(__dirname, 'dist', output, 'OpenConnect VPN.app', 'Contents', 'Resources', 'mihomo'));
+  }
   const executable = locations.find(file => fs.existsSync(file));
   if (!executable) throw new Error('OpenVPN requires Mihomo. Run brew install mihomo.');
   const version = spawnSync(executable, ['-v'], { encoding: 'utf8', timeout: 2500 });
@@ -387,7 +392,7 @@ function startManagedConnection(sender, config) {
       const routing = standalone
         ? prepareOpenVPN({ profile: config.openvpn, username: config.username, password: config.password })
         : prepareRouting(config.routing);
-      settings.routing = { ...routing, executable, onHealth: onOpenVPNHealth };
+      settings.routing = { ...routing, executable, onHealth: onOpenVPNHealth, onProgress: sendLog };
     }
   } catch (error) {
     return { success: false, error: error.message };

@@ -87,7 +87,7 @@ function buildConfig(routes, openvpn, network) {
     // Mihomo connects OpenVPN lazily. Exercise the actual exit before reporting Connected.
     'proxy-groups': [{
       name: 'Health', type: 'url-test', proxies: ['OPENVPN'], lazy: false,
-      url: 'https://1.1.1.1/cdn-cgi/trace', interval: 60, timeout: 20000
+      url: 'https://1.1.1.1/cdn-cgi/trace', interval: 30, timeout: 20000
     }],
     rules: ['IP-CIDR6,::/0,REJECT,no-resolve', ...rules.map(rule => rule.join(',')), 'MATCH,OPENVPN']
   };
@@ -160,6 +160,10 @@ function parseOpenVPN(text) {
   if (!options.server || !Number.isInteger(options.port) || options.port < 1 || options.port > 65535 ||
       !/^(tcp4?(-client)?|udp4?)$/.test(options.proto)) throw new Error('Invalid OpenVPN server, port or protocol.');
   options.proto = options.proto.startsWith('tcp') ? 'tcp' : 'udp';
+  // Mihomo otherwise advertises only the legacy cipher instead of the OpenVPN 2.6 defaults.
+  options['data-ciphers'] ??= ['AES-256-GCM', 'AES-128-GCM', 'CHACHA20-POLY1305'];
+  // Leave room for UDP encapsulation even when the uplink is itself a tunnel.
+  if (options.proto === 'udp') options.mtu ??= 1300;
   if (!options.ca || Boolean(options.cert) !== Boolean(options.key) || (!options.cert && !options.needsPassword)) {
     throw new Error('Expected inline <ca> with <cert> and <key> or auth-user-pass.');
   }

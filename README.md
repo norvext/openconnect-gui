@@ -82,6 +82,8 @@ OpenConnect profiles are stored in plaintext, password included. To keep the pas
 
 Mihomo routes captured IPv4 traffic through the selected server and rejects captured IPv6. The app waits for the TUN adapter and an HTTPS check through OpenVPN before showing **Connected**. There is no system kill switch. Ordinary routing can resume when Mihomo stops.
 
+If another VPN already routes traffic to the OpenVPN server through a macOS `utun` interface, the app binds the OpenVPN connection to that interface before creating its own tunnel. For server names it checks the default route. Keep the outer VPN connected and reconnect OpenVPN if the outer interface changes.
+
 ### Split tunneling with Mihomo
 
 One AnyConnect connection can share a session with a selected OpenVPN exit. If the app does not include [Mihomo](https://github.com/MetaCubeX/mihomo/releases), install it with `brew install mihomo` (1.19.35 or later). Leave its background service off. Split mode uses the native AnyConnect authentication helper for both password and 2FA sign-in.
@@ -101,7 +103,7 @@ One AnyConnect connection can share a session with a selected OpenVPN exit. If t
 
 Use a single `remote`, `dev tun`, TCP or UDP, inline `<ca>`, and either inline `<cert>` and `<key>` or `auth-user-pass`. The importer accepts a subset of OpenVPN settings, including embedded TLS keys. It rejects external key files, scripts, plugins and unsupported verification options. Provider routes and DNS settings do not override the rules.
 
-`*.corp.example` includes the domain itself and its subdomains. Use system DNS so Mihomo can associate connections with names. Apps with private DNS can bypass name matching. Cisco names use the gateway's IPv4 DNS servers. Direct names and the OpenVPN server name use Cloudflare DNS over the physical interface. Other names use Cloudflare or Quad9 over OpenVPN. The app checks the selected exit via HTTPS to `1.1.1.1` at startup and every minute.
+`*.corp.example` includes the domain itself and its subdomains. Use system DNS so Mihomo can associate connections with names. Apps with private DNS can bypass name matching. Cisco names use the gateway's IPv4 DNS servers. Direct names and the OpenVPN server name use Cloudflare DNS over the physical interface. Other names use Cloudflare or Quad9 over OpenVPN. The app checks the selected exit via HTTPS to `1.1.1.1` at startup and every 30 seconds. If the OpenVPN handshake succeeds but the first check fails, the app waits for one more check before ending the attempt.
 
 This mode requires an IPv4 Cisco gateway and a Wi-Fi or Ethernet uplink. Mihomo rejects captured IPv6 connections. Local network routes and apps that bind their own interfaces can bypass TUN. Reconnect after changing uplinks. **There is no system kill switch.** While Mihomo runs, OpenVPN traffic has no direct fallback. When either client exits, the session ends and macOS can resume ordinary routing.
 

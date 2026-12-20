@@ -1,4 +1,5 @@
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const { isIPv4 } = require('node:net');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -202,13 +203,28 @@ function prepareOpenConnect(session, vpncScript, routing, marker) {
   return { args: [session.executable, ...args], cookie };
 }
 
+function standaloneConfig({ openvpn, onProgress }) {
+  const config = buildConfig(null, openvpn);
+  // Resolve the outer VPN before Mihomo installs its own routes. Keep other traffic inside TUN.
+  const target = isIPv4(openvpn.server) ? openvpn.server : 'default';
+  const route = spawnSync('/sbin/route', ['-n', 'get', target], { encoding: 'utf8', timeout: 1500 });
+  const outer = route.status === 0 && /^\s*interface:\s*(utun\d+)\s*$/m.exec(route.stdout)?.[1];
+  if (outer) {
+    config['interface-name'] = outer;
+    config.proxies[0]['interface-name'] = outer;
+    config.tun['auto-detect-interface'] = false;
+    onProgress?.(`Connecting through the existing VPN on ${outer}.`);
+  }
+  return config;
+}
+
 function startTunnel(attempt, session, password, vpncScript, onConnected, routing) {
   if (/[\r\n\0]/.test(password)) throw new Error('Invalid administrator password.');
   const marker = 'OCGUI_NETWORK_' + randomUUID();
   const { args, cookie } = session ? prepareOpenConnect(session, vpncScript, routing, marker) : { args: [] };
   const program = session ? 'OpenConnect' : 'Mihomo';
   let sudoLine = password + '\n';
-  let initialLine = (session ? cookie : JSON.stringify(buildConfig(null, routing.openvpn))) + '\n';
+  let initialLine = (session ? cookie : JSON.stringify(standaloneConfig(routing))) + '\n';
   if (!session) routing.openvpn = null;
 
   // The privileged wrapper acknowledges that sudo has stopped reading stdin.
@@ -260,6 +276,9 @@ function startTunnel(attempt, session, password, vpncScript, onConnected, routin
     let sentConfig = false;
     let listening = false;
     let healthy = false;
+    let handshakeComplete = false;
+    let retried = false;
+    let openVPNError;
     let failure;
     let diagnostic;
     let drainTimer;
@@ -278,6 +297,7 @@ function startTunnel(attempt, session, password, vpncScript, onConnected, routin
       if (preamble.includes(ready)) {
         authorized = true;
         sentConfig = !session;
+        if (sentConfig) routing.onProgress?.('Administrator access granted. Starting Mihomo.');
         child.stdin.write(initialLine);
         initialLine = '';
         sudoLine = '';
@@ -316,10 +336,30 @@ function startTunnel(attempt, session, password, vpncScript, onConnected, routin
           if (line === marker + '_FAILED') throw new Error('Could not configure the Cisco network interface.');
           if (!sentConfig) return;
           if (line.includes('Start TUN listening error')) throw new Error('Mihomo could not configure TUN and DNS.');
-          if (line.includes('[TUN] Tun adapter listening at:')) listening = true;
+          if (line.includes('[OpenVPN](OPENVPN) handshake complete:')) {
+            handshakeComplete = true;
+            if (!connected) routing.onProgress?.('OpenVPN handshake complete. Checking HTTPS through the tunnel.');
+          }
+          if (line.includes('[OpenVPN](OPENVPN)') && line.includes('HALT,Too many connections')) {
+            openVPNError = 'OpenVPN server connection limit reached. Disconnect another session or try again later.';
+          }
+          if (line.includes('[TUN] Tun adapter listening at:')) {
+            listening = true;
+            routing.onProgress?.('TUN ready.');
+          }
           if (line.includes('Health Checked, proxy: OPENVPN,')) {
             healthy = line.includes('alive: true');
-            if (!healthy && !connected) throw new Error('OpenVPN connection failed. Check the profile and credentials.');
+            if (!healthy && !connected) {
+              // A previous UDP session can still occupy a server slot when switching profiles.
+              if (!handshakeComplete || retried) {
+                throw new Error(openVPNError || (handshakeComplete
+                  ? 'OpenVPN connected but HTTPS through the tunnel failed twice. Check for conflicting VPN routes.'
+                  : 'OpenVPN connection failed before the handshake. Check the server and credentials.'));
+              }
+              retried = true;
+              routing.onProgress?.(openVPNError ? 'OpenVPN server connection limit reached. Waiting to retry.'
+                : 'HTTPS check failed. Waiting to retry through the same VPN.');
+            }
             if (connected) routing.onHealth(healthy);
           }
         } catch (error) {

@@ -47,12 +47,24 @@ async function session(t, mode) {
     cat > "$FAKE/input.json"
     echo "$$" > "$FAKE/mi.pid"
     echo '[TUN] Tun adapter listening at: utun8'
+    if [ "$MODE" = openvpn-limit ] || [ "$MODE" = openvpn-retry ]; then
+      echo '[OpenVPN](OPENVPN) handshake complete: prefixes=[]'
+      echo '[OpenVPN](OPENVPN) OpenVPN link closed while reading packet: openvpn server terminated the control session: HALT,Too many connections'
+      echo 'Health Checked, proxy: OPENVPN, alive: false'
+      if [ "$MODE" = openvpn-limit ]; then echo 'Health Checked, proxy: OPENVPN, alive: false'; fi
+    fi
     if [ "$MODE" = openvpn-fail ]; then echo "Health Checked, proxy: OPENVPN, alive: false"; fi
     if [ "$MODE" = fail ]; then exit 1; fi
     sleep 0.08
     echo 'Health Checked, proxy: OPENVPN, url: https://1.1.1.1/cdn-cgi/trace, alive: true, delay: 30 ms'
     while :; do sleep 0.05; done`);
   const spawn = cp.spawn;
+  const progress = [];
+  t.mock.method(cp, 'spawnSync', (file, args) => {
+    assert.equal(file, '/sbin/route');
+    assert.deepEqual(args, ['-n', 'get', '192.0.2.20']);
+    return { status: 0, stdout: '  interface: ' + (mode === 'openvpn-nested' ? 'utun5' : 'en0') + '\n' };
+  });
   stub('ifconfig', 'echo "$@" > "$FAKE/ifconfig"');
   stub('route', 'case "$2" in get) echo "interface: en0" ;; add) echo "$@" > "$FAKE/route" ;; *) exit 1 ;; esac');
   t.mock.method(cp, 'spawn', (file, args, opts) => {
@@ -82,7 +94,8 @@ async function session(t, mode) {
   let connected = false;
   const onConnected = () => { connected = true; };
   const running = standalone ? attempt.runOpenVPN({
-    executable: mihomo, openvpn: { key: 'private-key', password: 'dummy-password' }
+    executable: mihomo, openvpn: { server: '192.0.2.20', key: 'private-key', password: 'dummy-password' },
+    onProgress: message => progress.push(message)
   }, async () => 'admin', onConnected) : attempt.run(helper, {
     executables: [oc], server: 'https://corp.example', authgroup: '', serverCert: '',
     username: 'user', password: 'dummy-password', code: mode === 'password' ? '' : '123456',
@@ -95,7 +108,7 @@ async function session(t, mode) {
   const timeout = setTimeout(() => attempt.cancel(), 3500);
   t.after(() => clearTimeout(timeout));
   const read = file => fs.readFileSync(path.join(dir, file), 'utf8').trim();
-  return { attempt, running, read, connected: () => connected };
+  return { attempt, running, read, progress, connected: () => connected };
 }
 
 test('waits for the OpenVPN probe and closes both children on disconnect', async t => {
@@ -146,11 +159,40 @@ test('standalone OpenVPN runs only Mihomo, sends secrets via stdin and stops on 
   assert.equal(s.read('mi.stop'), 'stopped');
 });
 
+test('keeps the OpenVPN transport on the existing VPN when starting a second TUN', async t => {
+  const s = await session(t, 'openvpn-nested');
+  for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
+  assert.equal(s.connected(), true);
+  const config = JSON.parse(s.read('input.json'));
+  assert.equal(config['interface-name'], 'utun5');
+  assert.equal(config.proxies[0]['interface-name'], 'utun5');
+  assert.equal(config.tun['auto-detect-interface'], false);
+  assert.deepEqual(config.tun['route-exclude-address'], []);
+  assert.match(s.progress.join(' '), /utun5.*TUN ready/);
+  assert.doesNotMatch(s.progress.join(' '), /private-key|dummy-password|192\.0\.2\.20/);
+});
+
 test('standalone OpenVPN never reports Connected for a failed exit check', async t => {
   const s = await session(t, 'openvpn-fail');
   await assert.rejects(s.running, /OpenVPN connection failed/);
   assert.equal(s.connected(), false);
   assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('reports the OpenVPN server connection limit without exposing its log', async t => {
+  const s = await session(t, 'openvpn-limit');
+  await assert.rejects(s.running, /connection limit/);
+  assert.equal(s.connected(), false);
+  assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('waits for the next HTTPS probe after a transient post-handshake failure', async t => {
+  const s = await session(t, 'openvpn-retry');
+  for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
+  assert.equal(s.connected(), true);
+  const group = JSON.parse(s.read('input.json'))['proxy-groups'][0];
+  assert.ok(group.interval * 1000 + group.timeout < 60000);
+  assert.match(s.progress.join(' '), /handshake complete.*retry/i);
 });
 
 test('cancelling during the administrator prompt discards the OpenVPN profile', async t => {

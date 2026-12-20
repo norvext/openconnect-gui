@@ -74,6 +74,21 @@ test('imports an inline HideMyName-style profile without inheriting global route
   assert.equal(parsed.needsPassword, true);
 });
 
+test('UDP profiles with only a legacy cipher negotiate modern data ciphers in both modes', () => {
+  const udp = profile.replace('tcp-client', 'udp').replace(/data-ciphers .*\nauth SHA256/, '');
+  const parsed = parseOpenVPN(udp);
+  for (const link of [undefined, network]) {
+    const proxy = buildConfig(routes, parsed, link).proxies.at(-1);
+    assert.equal(proxy.cipher, 'AES-256-CBC');
+    assert.deepEqual(proxy['data-ciphers'], ['AES-256-GCM', 'AES-128-GCM', 'CHACHA20-POLY1305']);
+    assert.equal(proxy.mtu, 1300);
+  }
+  const explicit = parseOpenVPN(udp + '\ntun-mtu 1380\nncp-ciphers AES-128-GCM');
+  assert.equal(explicit.mtu, 1380);
+  assert.deepEqual(explicit['data-ciphers'], ['AES-128-GCM']);
+  assert.equal(parseOpenVPN(profile).mtu, undefined);
+});
+
 test('rejects scripts, file references, ambiguous endpoints and unsupported security settings', () => {
   for (const directive of ['up /tmp/example', 'plugin lib.so', 'ca ../file', 'remote second.example 443',
     'verify-x509-name custom', 'data-ciphers', 'auth-user-pass credentials', 'config more.ovpn',
