@@ -84,6 +84,14 @@ Mihomo routes captured IPv4 traffic through the selected server and rejects capt
 
 If another VPN already routes traffic to the OpenVPN server through a macOS `utun` interface, the app binds the OpenVPN connection to that interface before creating its own tunnel. For server names it checks the default route. Keep the outer VPN connected and reconnect OpenVPN if the outer interface changes.
 
+#### hidemy.name Chameleon
+
+To use Chameleon, import a hidemy.name OpenVPN UDP profile with a single IPv4 endpoint and embedded certificates. Select **hidemy.name Chameleon** in the profile editor or under the selected exit in **Routing**, then save the profile. The choice applies to that file. Replacing the file resets the option.
+
+The hidemy.name app can stay closed. OpenConnect VPN reads the local server catalog saved by hidemy.name for macOS 2.2.6. The original server address and port must match exactly one catalog entry. If the entry is missing, refresh the catalog in hidemy.name or import an updated profile. The app will not retry using ordinary UDP.
+
+Chameleon uses the provider's separate `maskUDP` port in place of the regular `tls-crypt-v2` transport. A local helper runs without administrator privileges. Mihomo still authenticates the VPN server and uses the certificates from the selected file. Only the Chameleon selection is added to the profile. The transport key stays out of the renderer, logs and command line.
+
 ### Split tunneling with Mihomo
 
 One AnyConnect connection can share a session with a selected OpenVPN exit. If the app does not include [Mihomo](https://github.com/MetaCubeX/mihomo/releases), install it with `brew install mihomo` (1.19.35 or later). Leave its background service off. Split mode uses the native AnyConnect authentication helper for both password and 2FA sign-in.
@@ -107,7 +115,7 @@ Use a single `remote`, `dev tun`, TCP or UDP, inline `<ca>`, and either inline `
 
 This mode requires an IPv4 Cisco gateway and a Wi-Fi or Ethernet uplink. Mihomo rejects captured IPv6 connections. Local network routes and apps that bind their own interfaces can bypass TUN. Reconnect after changing uplinks. **There is no system kill switch.** While Mihomo runs, OpenVPN traffic has no direct fallback. When either client exits, the session ends and macOS can resume ordinary routing.
 
-Run `npm run test:routing` for synthetic profiles and simulated process lifecycles. Set `MIHOMO_TEST_BIN` to an absolute binary path to also validate the generated configuration and test routing through three loopback proxies. The live test has no TUN, system DNS changes, VPN credentials or administrator privileges.
+Run `npm run test:routing` for synthetic profiles and simulated process lifecycles. Set `MIHOMO_TEST_BIN` to an absolute binary path to also validate the generated configuration and test routing through three loopback proxies. After `node native/build.js`, this also tests Chameleon over loopback. The tests use no system TUN, DNS changes, VPN credentials or administrator privileges.
 
 ### Diagnostics
 

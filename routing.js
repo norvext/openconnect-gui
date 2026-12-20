@@ -2,6 +2,7 @@ const { isIPv4 } = require('node:net');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { chameleonService } = require('./chameleon');
 
 function supportedMihomo(version) {
   const match = /^Mihomo Meta v(\d+)\.(\d+)\.(\d+) darwin /i.exec(version);
@@ -82,7 +83,8 @@ function buildConfig(routes, openvpn, network) {
         { name: 'CISCO', type: 'direct', 'interface-name': tun },
         { name: 'BYPASS', type: 'direct', 'interface-name': uplink }
       ] : []),
-      { ...openvpn, name: 'OPENVPN', type: 'openvpn', 'interface-name': uplink, 'ip-version': 'ipv4', udp: true }
+      { ...openvpn, name: 'OPENVPN', type: 'openvpn', 'interface-name': openvpn.server === '127.0.0.1' ? 'lo0' : uplink,
+        'ip-version': 'ipv4', udp: true }
     ],
     // Mihomo connects OpenVPN lazily. Exercise the actual exit before reporting Connected.
     'proxy-groups': [{
@@ -195,6 +197,15 @@ function prepareOpenVPN({ profile, username, password }) {
   const { hash, options } = readProfile(profile?.file);
   if (hash !== profile.hash) throw new Error('The OpenVPN file has changed. Import it again.');
   const { needsPassword, ...openvpn } = options;
+  if (profile.chameleon) {
+    if (profile.chameleon !== true || openvpn.proto !== 'udp' || !isIPv4(openvpn.server) || needsPassword ||
+        !openvpn.cert || !openvpn.key || openvpn['tls-auth'] || openvpn['tls-crypt']) {
+      throw new Error('Chameleon requires a hidemy.name UDP profile with an IPv4 server and embedded certificates.');
+    }
+    // The provider's maskUDP listener uses a separate port and OpenVPN control channel format.
+    delete openvpn['tls-crypt-v2'];
+    return { openvpn, chameleon: chameleonService(openvpn) };
+  }
   if (needsPassword) {
     if (![username, password].every(s => typeof s === 'string' && s && s.length <= 4096 && !/[\r\n\0]/.test(s))) {
       throw new Error('Enter the OpenVPN username and password.');

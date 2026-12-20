@@ -1,4 +1,5 @@
 import { ArrowLeft, Globe, Network, Plus, Route, Trash2 } from 'lucide-react';
+import { ChameleonOption } from './ProfileEditor';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
 import { Card, CardHeader, CardContent, CardTitle } from './ui/card';
@@ -70,6 +71,9 @@ function RoutingPanel({ value, onChange, name, anyConnect, disabled, showAlert, 
           <p className="text-xs text-muted-foreground break-all">
             {selected?.file || 'Select one or more .ovpn files with embedded certificates and keys. Keep the files in place.'}
           </p>
+          <ChameleonOption profile={selected} disabled={locked} onChange={next => update({
+            profiles: value.profiles.map(profile => profile === selected ? next : profile),
+          })} />
           {!value.enabled && anyConnect && <p className="text-sm text-muted-foreground">Routing is off. Connect will use the standard AnyConnect settings.</p>}
         </CardContent>
       </Card>

@@ -7,6 +7,25 @@ import { protocols } from './ProfileGallery';
 
 const selectClass = 'block h-10 w-full rounded-md border bg-background px-3 text-sm focus-visible:ring-2 focus-visible:ring-ring';
 
+export function ChameleonOption({ profile, disabled, onChange }) {
+  if (!profile || profile.needsPassword) return null;
+  const { chameleon, ...file } = profile;
+  return (
+    <div className="space-y-1">
+      <Label className="cursor-pointer">
+        <input type="checkbox" id="chameleon" className="mr-2 h-4 w-4 align-middle accent-primary"
+          aria-describedby="chameleon-help" disabled={disabled} checked={chameleon === true}
+          onChange={e => onChange(e.target.checked ? { ...file, chameleon: true } : file)} />
+        hidemy.name Chameleon
+      </Label>
+      <p id="chameleon-help" className="text-xs leading-5 text-muted-foreground">
+        Use a hidemy.name UDP .ovpn with embedded certificates. Chameleon replaces tls-crypt-v2 and uses
+        a separate port from the hidemy.name macOS app’s local server list. That app can stay closed.
+      </p>
+    </div>
+  );
+}
+
 export default function ProfileEditor({
   draft, editing, credentials, onChange, onRouting, onCancel, onDelete, onSave, onConnect,
   canConnect, canSave, busy, error, switching, onImport,
@@ -71,6 +90,7 @@ export default function ProfileEditor({
                 Use a file with embedded keys and keep it in place. OpenVPN requires Mihomo 1.19.35 or later.
                 {server?.needsPassword && ' Sign-in details are used only for this connection.'}
               </p>
+              <ChameleonOption profile={server} onChange={openvpn => onChange({ openvpn })} />
             </div>
           )}
           {!standalone && !credentials && <>

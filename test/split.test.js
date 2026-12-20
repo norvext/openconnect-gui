@@ -47,6 +47,11 @@ async function session(t, mode) {
     cat > "$FAKE/input.json"
     echo "$$" > "$FAKE/mi.pid"
     echo '[TUN] Tun adapter listening at: utun8'
+    if [ "$MODE" = openvpn-no-traffic ]; then
+      echo '[OpenVPN](OPENVPN) handshake complete: prefixes=[]'
+      echo 'Health Checked, proxy: OPENVPN, alive: false'
+      echo 'Health Checked, proxy: OPENVPN, alive: false'
+    fi
     if [ "$MODE" = openvpn-limit ] || [ "$MODE" = openvpn-retry ]; then
       echo '[OpenVPN](OPENVPN) handshake complete: prefixes=[]'
       echo '[OpenVPN](OPENVPN) OpenVPN link closed while reading packet: openvpn server terminated the control session: HALT,Too many connections'
@@ -94,7 +99,7 @@ async function session(t, mode) {
   let connected = false;
   const onConnected = () => { connected = true; };
   const running = standalone ? attempt.runOpenVPN({
-    executable: mihomo, openvpn: { server: '192.0.2.20', key: 'private-key', password: 'dummy-password' },
+    executable: mihomo, openvpn: { server: '192.0.2.20', proto: 'udp', key: 'private-key', password: 'dummy-password' },
     onProgress: message => progress.push(message)
   }, async () => 'admin', onConnected) : attempt.run(helper, {
     executables: [oc], server: 'https://corp.example', authgroup: '', serverCert: '',
@@ -177,6 +182,12 @@ test('standalone OpenVPN never reports Connected for a failed exit check', async
   await assert.rejects(s.running, /OpenVPN connection failed/);
   assert.equal(s.connected(), false);
   assert.equal(s.read('mi.stop'), 'stopped');
+});
+
+test('distinguishes a failed HTTPS check after UDP sign-in from an authentication error', async t => {
+  const s = await session(t, 'openvpn-no-traffic');
+  await assert.rejects(s.running, /UDP handshake succeeded.*HTTPS.*another network/);
+  assert.equal(s.connected(), false);
 });
 
 test('reports the OpenVPN server connection limit without exposing its log', async t => {

@@ -382,6 +382,11 @@ function onOpenVPNHealth(healthy) {
   sendLog(healthy ? 'OpenVPN is reachable again.' : 'OpenVPN is unavailable. Retrying through the selected profile.', healthy ? 'info' : 'error');
 }
 
+function nativeHelper(name) {
+  return app.isPackaged ? path.join(process.resourcesPath, name)
+    : path.join(__dirname, 'dist', 'native', process.arch, name);
+}
+
 function startManagedConnection(sender, config) {
   const standalone = config.protocol === 'openvpn';
   let settings;
@@ -392,6 +397,10 @@ function startManagedConnection(sender, config) {
       const routing = standalone
         ? prepareOpenVPN({ profile: config.openvpn, username: config.username, password: config.password })
         : prepareRouting(config.routing);
+      if (routing.chameleon) {
+        routing.chameleon.helper = nativeHelper('chameleon');
+        if (!fs.existsSync(routing.chameleon.helper)) throw new Error('This build does not include the Chameleon helper.');
+      }
       settings.routing = { ...routing, executable, onHealth: onOpenVPNHealth, onProgress: sendLog };
     }
   } catch (error) {
@@ -413,9 +422,7 @@ function startManagedConnection(sender, config) {
         });
         return;
       }
-      const helper = app.isPackaged
-        ? path.join(process.resourcesPath, 'anyconnect-auth')
-        : path.join(__dirname, 'dist', 'native', process.arch, 'anyconnect-auth');
+      const helper = nativeHelper('anyconnect-auth');
       const executable = await getOpenConnectPath();
       if (!attempt.signal.aborted) {
         settings.executables = [...new Set([...openConnectLocations(true).filter(file => fs.existsSync(file)), executable])];
@@ -431,6 +438,7 @@ function startManagedConnection(sender, config) {
     } finally {
       settings.code = '';
       settings.password = '';
+      settings.routing?.chameleon?.key.fill(0);
       sender.removeListener('destroyed', cancel);
       anyConnectAttempt = null;
       updateStatus('disconnected');

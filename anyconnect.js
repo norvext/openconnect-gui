@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { buildConfig, networkScript, routingWatcher } = require('./routing');
+const { withChameleon } = require('./chameleon');
 
 const fieldLimit = 64 * 1024;
 // OpenConnect 9.12 and later read at most 4096 bytes from --cookie-on-stdin.
@@ -203,13 +204,17 @@ function prepareOpenConnect(session, vpncScript, routing, marker) {
   return { args: [session.executable, ...args], cookie };
 }
 
-function standaloneConfig({ openvpn, onProgress }) {
-  const config = buildConfig(null, openvpn);
+function openVPNInterface(openvpn) {
   // Resolve the outer VPN before Mihomo installs its own routes. Keep other traffic inside TUN.
   const target = isIPv4(openvpn.server) ? openvpn.server : 'default';
   const route = spawnSync('/sbin/route', ['-n', 'get', target], { encoding: 'utf8', timeout: 1500 });
-  const outer = route.status === 0 && /^\s*interface:\s*(utun\d+)\s*$/m.exec(route.stdout)?.[1];
-  if (outer) {
+  return route.status === 0 && /^\s*interface:\s*((?:utun|en)\d+)\s*$/m.exec(route.stdout)?.[1];
+}
+
+function standaloneConfig({ openvpn, onProgress, chameleon }) {
+  const config = buildConfig(null, openvpn);
+  const outer = !chameleon && openVPNInterface(openvpn);
+  if (outer && outer.startsWith('utun')) {
     config['interface-name'] = outer;
     config.proxies[0]['interface-name'] = outer;
     config.tun['auto-detect-interface'] = false;
@@ -220,9 +225,18 @@ function standaloneConfig({ openvpn, onProgress }) {
 
 function startTunnel(attempt, session, password, vpncScript, onConnected, routing) {
   if (/[\r\n\0]/.test(password)) throw new Error('Invalid administrator password.');
+  const start = () => runTunnel(attempt, session, password, vpncScript, onConnected, routing);
+  if (!routing?.chameleon) return start();
+  routing.uplink = openVPNInterface(routing.openvpn);
+  if (!routing.uplink) throw new Error('Chameleon could not find a route to the OpenVPN server.');
+  return withChameleon(attempt, routing, start);
+}
+
+function runTunnel(attempt, session, password, vpncScript, onConnected, routing) {
   const marker = 'OCGUI_NETWORK_' + randomUUID();
   const { args, cookie } = session ? prepareOpenConnect(session, vpncScript, routing, marker) : { args: [] };
   const program = session ? 'OpenConnect' : 'Mihomo';
+  const transport = routing?.openvpn.proto === 'tcp' ? 'TCP' : 'UDP';
   let sudoLine = password + '\n';
   let initialLine = (session ? cookie : JSON.stringify(standaloneConfig(routing))) + '\n';
   if (!session) routing.openvpn = null;
@@ -353,7 +367,7 @@ function startTunnel(attempt, session, password, vpncScript, onConnected, routin
               // A previous UDP session can still occupy a server slot when switching profiles.
               if (!handshakeComplete || retried) {
                 throw new Error(openVPNError || (handshakeComplete
-                  ? 'OpenVPN connected but HTTPS through the tunnel failed twice. Check for conflicting VPN routes.'
+                  ? `OpenVPN ${transport} handshake succeeded, but both HTTPS checks through the tunnel failed. Try the same profile on another network.`
                   : 'OpenVPN connection failed before the handshake. Check the server and credentials.'));
               }
               retried = true;

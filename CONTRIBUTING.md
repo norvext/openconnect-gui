@@ -12,6 +12,8 @@ Issues labelled [`good first issue`](https://github.com/jadedm/openconnect-gui/i
 ## Set up
 
 You need macOS, Node.js 22 (the exact version is in `.nvmrc`), npm, and OpenConnect (`brew install openconnect`). `expect` ships with macOS.
+
+Chameleon builds use `brew install openssl@3`. The native build links the static crypto library and includes its license in the app. For cross-compilation, set `OPENSSL_PREFIX` to an OpenSSL 3 installation for the target architecture containing `include/`, `lib/libcrypto.a` and `LICENSE.txt`. Set `MACOSX_DEPLOYMENT_TARGET` to a version supported by that library. Without OpenSSL, development builds can still run the other protocols.
 Building the AnyConnect 2FA helper also requires Xcode Command Line Tools and the OpenConnect header. For a custom OpenConnect installation, set `OPENCONNECT_INCLUDE_DIR` to the directory containing `openconnect.h`.
 
 ```bash

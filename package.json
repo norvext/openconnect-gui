@@ -57,6 +57,7 @@
     "files": [
       "main.js",
       "anyconnect.js",
+      "chameleon.js",
       "routing.js",
       "preload.js",
       "dist/pages/**/*",
@@ -89,6 +90,14 @@
         {
           "from": "dist/native/${arch}/anyconnect-auth",
           "to": "anyconnect-auth"
+        },
+        {
+          "from": "dist/native/${arch}/chameleon",
+          "to": "chameleon"
+        },
+        {
+          "from": "dist/native/${arch}/OpenSSL-LICENSE.txt",
+          "to": "OpenSSL-LICENSE.txt"
         }
       ]
     }

@@ -82,6 +82,8 @@ export default function ProfileGallery({ profiles, status, activeProfile, busy, 
           const protocol = profile.protocol || 'anyconnect';
           const method = protocol === 'openvpn' ? 'Mihomo' :
             protocol === 'anyconnect' && profile.authenticationMethod === '2fa' ? '2FA' : 'Password';
+          const exit = protocol === 'openvpn' ? profile.openvpn : protocol === 'anyconnect' && profile.routing?.enabled &&
+            profile.routing.profiles.find(item => item.file === profile.routing.selected);
           const action = active ? (connected ? 'Disconnect' : 'Cancel') : (connected ? 'Switch' : 'Connect');
           return (
             <article key={index} className={`relative overflow-hidden rounded-2xl border bg-white shadow-sm ${active ? 'border-emerald-400' : ''}`}>
@@ -94,7 +96,7 @@ export default function ProfileGallery({ profiles, status, activeProfile, busy, 
                 <p className="truncate text-[13px] text-muted-foreground" title={profile.server}>{profile.server?.replace(/^https?:\/\//i, '')}</p>
                 <div className="my-3 flex items-center gap-2 text-xs text-muted-foreground">
                   <Lock size={14} className="shrink-0" />
-                  <span className="truncate">{protocols[protocol] || protocol} · {method}</span>
+                  <span className="truncate">{protocols[protocol] || protocol} · {method}{exit?.chameleon && ' · Chameleon'}</span>
                 </div>
                 <div className="flex gap-2">
                   <Button variant="secondary" disabled={busy || (!active && ((!installed && protocol !== 'openvpn') || status === 'connecting'))}
