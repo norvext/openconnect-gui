@@ -41,12 +41,12 @@ Some behaviour differs between `npm start` and the packaged app, because package
 ## How the app is put together
 
 - `main.js` is the Electron main process: windows, the menu bar icon, startup checks, and every IPC handler (connect, disconnect, profiles, routes, processes, installer).
-- `preload.js` is the bridge for the main window. A new IPC handler needs an entry here before the main window can call it. The splash, installer and password windows call `ipcRenderer` directly for now ([#12](https://github.com/jadedm/openconnect-gui/issues/12)).
+- `preload.js` is the bridge for the main window. A new IPC handler needs an entry here before the main window can call it. The administrator prompt uses `password-preload.js`. The splash and installer windows call `ipcRenderer` directly for now ([#12](https://github.com/jadedm/openconnect-gui/issues/12)).
 - `src/` is the React UI. `pages/` holds four HTML entry points (main window, splash, installer helper, sudo password prompt), each mounting one component from `src/`.
 
 ### How a connection works
 
-`main.js` builds the `openconnect` arguments from the form and asks for the sudo password in its own window (`pages/password-prompt.html`). It then runs `vpn-connect.exp`, an `expect` script that starts `sudo -S openconnect` in a pseudo-terminal and answers the sudo, username and password prompts in order.
+`main.js` builds the `openconnect` arguments from the form and asks for the sudo password in its own window (`pages/password-prompt.html`). For password connections using Expect, it passes the credentials to `vpn-connect.exp` on stdin. The script uses a unique sudo prompt to distinguish it from gateway prompts.
 
 For an AnyConnect `2FA` profile, the app collects the code before contacting the gateway. An unprivileged helper uses the installed OpenConnect library to handle sign-in. The main process hands the authenticated session to OpenConnect over stdin when starting the tunnel.
 

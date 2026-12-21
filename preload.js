@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('electronAPI', {
   // VPN connection methods
   connectVPN: (config) => ipcRenderer.invoke('connect-vpn', config),
-  disconnectVPN: () => ipcRenderer.invoke('disconnect-vpn'),
+  disconnectVPN: id => ipcRenderer.invoke('disconnect-vpn', id),
   respondVpnAuthentication: (reply) => ipcRenderer.invoke('respond-vpn-authentication', reply),
   getStatus: () => ipcRenderer.invoke('get-status'),
   checkOpenConnect: () => ipcRenderer.invoke('check-openconnect'),

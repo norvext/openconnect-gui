@@ -19,7 +19,9 @@ app.whenReady().then(async () => {
   let disconnects = 0;
   ipcMain.handle('check-openconnect', () => ({ installed: true }));
   ipcMain.handle('load-profiles', () => ({ success: true, profiles }));
-  ipcMain.handle('get-status', () => 'disconnected');
+  let tunnels = [];
+  const publish = () => web.send('status-changed', { status: tunnels.length ? 'connected' : 'disconnected', tunnels });
+  ipcMain.handle('get-status', () => ({ status: 'disconnected', tunnels }));
   ipcMain.handle('save-profiles', (_, next) => {
     profiles = next;
     return { success: true };
@@ -27,10 +29,13 @@ app.whenReady().then(async () => {
   ipcMain.handle('import-openvpn', (_, multiple) => ({ profiles: multiple ? [udp, openvpn] : [imported] }));
   ipcMain.handle('connect-vpn', (_, config) => {
     connections.push(config);
-    web.send('status-changed', 'connected');
+    tunnels.push({ id: String(connections.length), name: config.name, protocol: config.protocol,
+      mode: config.routing.mode, status: 'connected', ip: '10.0.0.' + connections.length });
+    publish();
     return { success: true };
   });
-  ipcMain.handle('disconnect-vpn', () => {
+  ipcMain.handle('disconnect-vpn', (_, id) => {
+    tunnels = tunnels.filter(t => id && t.id !== id);
     disconnects++;
     return { success: true };
   });
@@ -81,13 +86,13 @@ app.whenReady().then(async () => {
   await fill('#openvpnPassword', 'temporary');
   await run("document.querySelector('dialog button[value=connect]').click()");
   await wait("document.querySelector('article').innerText.includes('Disconnect')");
-  assert.deepEqual(connections[0], { protocol: 'openvpn', server: openvpn.server, openvpn, username: 'test', password: 'temporary' });
+  assert.deepEqual(connections[0], { split: false, name: 'Home', routing: { mode: 'full' }, protocol: 'openvpn', server: openvpn.server, openvpn, username: 'test', password: 'temporary' });
   await fill('[type=search]', '');
   await click('Switch');
   await wait("document.querySelector('header').innerText.includes('Disconnecting')");
   assert.equal(disconnects, 1);
   assert.equal(connections.length, 1);
-  web.send('status-changed', 'disconnected');
+  publish();
   await wait("document.querySelector('article').innerText.includes('Disconnect')");
   assert.equal(connections[1].server, 'office.example');
   await click('Edit Home');
@@ -96,7 +101,7 @@ app.whenReady().then(async () => {
   assert.equal(profiles[0].name, 'Office');
   await click('Disconnect');
   await wait("document.querySelector('header').innerText.includes('Disconnecting')");
-  web.send('status-changed', 'disconnected');
+  publish();
   imported = udp;
   await click('New profile');
   await fill('#protocol', 'openvpn');
@@ -117,28 +122,84 @@ app.whenReady().then(async () => {
   assert.deepEqual(connections[2].openvpn, masked);
   await click('Disconnect');
   await wait("document.querySelector('header').innerText.includes('Disconnecting')");
-  web.send('status-changed', 'disconnected');
+  publish();
   await fill('[type=search]', '');
   await click('Edit Office');
   await fill('#authenticationMethod', '2fa');
-  await run("Array.from(document.querySelectorAll('dialog button')).find(b => b.textContent.startsWith('Split tunneling')).click()");
-  await wait("document.body.innerText.includes('Use Mihomo')");
-  await click('Import .ovpn');
-  await wait("document.querySelector('#chameleon')?.checked === false");
-  await run("document.querySelector('#chameleon').click()");
-  await run("Array.from(document.querySelectorAll('main button')).find(b => b.textContent === 'Connection').click()");
-  await wait("document.querySelector('#authenticationMethod')?.value === '2fa'");
   await click('Save profile');
   await wait("document.querySelector('article').innerText.includes('2FA')");
-  assert.deepEqual(profiles[0].routing.profiles, [masked, openvpn]);
   await click('Connect');
   await wait("!!document.querySelector('#vpn-authentication-answer')");
   assert.equal(connections.length, 3);
   await fill('#vpn-authentication-answer', 'mock');
   await run("document.querySelector('dialog button[type=submit]').click()");
-  await wait("document.querySelector('article').innerText.includes('Disconnect')");
-  assert.deepEqual(connections[3].routing.profile, masked);
-  console.log('Profile gallery checks passed');
+  await wait("document.querySelector('section')?.innerText.includes('10.0.0.4')");
+  assert.equal(connections[3].routing.mode, 'full');
+  await click('Split Connect');
+  await wait("!!document.querySelector('#addresses')");
+  assert.equal(connections.length, 4);
+  await fill('#addresses', '10.20.0.0/16');
+  await run("document.querySelector('dialog button[value=connect]').click()");
+  await wait("document.querySelector('section')?.innerText.includes('10.0.0.5')");
+  assert.equal(disconnects, 3);
+  assert.equal(connections[4].split, true);
+  assert.deepEqual(connections[4].routing, { mode: 'selected', addresses: '10.20.0.0/16' });
+  const summary = await run("document.querySelector('section').innerText");
+  for (const value of ['Office', 'AnyConnect', 'UDP', 'OpenVPN', '10.0.0.4', '10.0.0.5']) assert.ok(summary.includes(value));
+  assert.equal(await run("document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth"), true);
+  await click('Disconnect');
+  assert.deepEqual(tunnels.map(t => t.name), ['UDP']);
+  publish();
+  await wait("!document.querySelector('section').innerText.includes('Office')");
+  await click('Disconnect all');
+  assert.equal(tunnels.length, 0);
+  publish();
+  await wait("!document.querySelector('section[aria-label]')");
+  await click('Routing');
+  await wait("!!document.querySelector('#routing-profile')");
+  await fill('#routing-profile', 'UDP');
+  await run("document.querySelectorAll('input[name=coverage]')[1].click()");
+  await fill('#addresses', '*.example.org');
+  await click('Save routing');
+  await wait("document.querySelectorAll('article').length === 2");
+  assert.deepEqual(profiles[1].routing, { mode: 'selected', addresses: '*.example.org' });
+  assert.deepEqual(profiles[1].openvpn, masked);
+  profiles = [{ ...profiles[0], routing: { enabled: true, profiles: [masked], selected: masked.file,
+    cisco: '*.old.example', direct: 'public.old.example' } }];
+  await window.loadFile(path.resolve(__dirname, '../dist/pages/index.html'));
+  await wait("document.querySelectorAll('article').length === 2");
+  assert.equal(profiles.length, 1);
+  await click('Routing');
+  await wait("document.querySelector('#addresses')?.value === '*.old.example'");
+  assert.equal(await run("document.querySelector('#direct').value"), 'public.old.example');
+  await click('Save routing');
+  await wait("document.querySelectorAll('article').length === 2");
+  assert.deepEqual(profiles[1].openvpn, masked);
+  assert.equal(profiles[0].routing.mode, 'selected');
+  const prompt = new BrowserWindow({
+    width: 520, height: 490, show: false,
+    webPreferences: { preload: path.resolve(__dirname, '../password-preload.js'), sandbox: true, contextIsolation: true },
+  });
+  const submission = require('node:events').once(ipcMain, 'sudo-password-entered');
+  await prompt.loadFile(path.resolve(__dirname, '../dist/pages/password-prompt.html'));
+  assert.equal(await prompt.webContents.executeJavaScript(`(async () => {
+    while (!document.querySelector('#password')) await new Promise(resolve => setTimeout(resolve, 10));
+    const checkbox = document.querySelector('input[type=checkbox]');
+    if (checkbox.checked || window.require || document.documentElement.scrollHeight > innerHeight) return false;
+    checkbox.click();
+    const input = document.querySelector('#password');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'test-only');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await Promise.resolve();
+    document.querySelector('button[type=submit]').click();
+    return true;
+  })()`), true);
+  const [event, password, remember] = await submission;
+  assert.equal(event.sender, prompt.webContents);
+  assert.equal(password, 'test-only');
+  assert.equal(remember, true);
+  prompt.close();
+  console.log('Profile gallery and administrator prompt checks passed');
   app.exit(0);
 }).catch(error => {
   console.error(error);

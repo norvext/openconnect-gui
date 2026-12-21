@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronRight, Eye, EyeOff, FileUp, Route, Trash2 } from 'lucide-react';
+import { Eye, EyeOff, FileUp, Trash2 } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { RoutingFields } from './RoutingPanel';
 import { protocols } from './ProfileGallery';
 
 const selectClass = 'block h-10 w-full rounded-md border bg-background px-3 text-sm focus-visible:ring-2 focus-visible:ring-ring';
@@ -27,7 +28,7 @@ export function ChameleonOption({ profile, disabled, onChange }) {
 }
 
 export default function ProfileEditor({
-  draft, editing, credentials, onChange, onRouting, onCancel, onDelete, onSave, onConnect,
+  draft, editing, credentials, onChange, split, onCancel, onDelete, onSave, onConnect,
   canConnect, canSave, busy, error, switching, onImport,
 }) {
   const dialog = useRef(null);
@@ -39,8 +40,7 @@ export default function ProfileEditor({
   const { protocol, routing } = draft;
   const anyConnect = protocol === 'anyconnect';
   const standalone = protocol === 'openvpn';
-  const split = anyConnect && routing.enabled;
-  const server = standalone ? draft.openvpn : split && routing.profiles.find(p => p.file === routing.selected);
+  const server = standalone && draft.openvpn;
   const field = key => ({
     id: key, name: key, value: draft[key] || '',
     onChange: event => onChange({ [key]: event.target.value }),
@@ -50,7 +50,7 @@ export default function ProfileEditor({
     <dialog ref={dialog} aria-labelledby="profile-title" onCancel={e => { e.preventDefault(); if (!busy) onCancel(); }}
       className="fixed left-1/2 top-1/2 m-0 max-h-[94vh] w-[456px] -translate-x-1/2 -translate-y-1/2 overflow-auto rounded-2xl bg-white p-6 text-foreground shadow-xl backdrop:bg-slate-900/40 backdrop:backdrop-blur-sm">
       <h2 id="profile-title" className="mb-4 break-words text-[22px] font-bold tracking-tight">
-        {credentials ? `Connect to ${draft.name || draft.server}` : editing ? 'Edit profile' : 'New profile'}
+        {split ? `Split Connect · ${draft.name || draft.server}` : credentials ? `Connect to ${draft.name || draft.server}` : editing ? 'Edit profile' : 'New profile'}
       </h2>
       <form onSubmit={e => {
         e.preventDefault();
@@ -131,14 +131,8 @@ export default function ProfileEditor({
                 </div>
               </div>
             </details>
-            {anyConnect && (
-              <button type="button" className="flex w-full items-center gap-2 text-sm font-medium hover:text-primary" onClick={onRouting}>
-                <Route size={16} />Split tunneling
-                <span className="ml-auto truncate text-muted-foreground">{split ? server?.name || 'Select a profile' : 'Off'}</span>
-                <ChevronRight size={16} />
-              </button>
-            )}
           </>}
+          {!credentials && <RoutingFields value={routing} onChange={routing => onChange({ routing })} />}
           {server?.needsPassword && (
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -153,17 +147,17 @@ export default function ProfileEditor({
           )}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <div className="flex flex-wrap justify-end gap-2 pt-2">
-            {editing && !credentials && (
+            {editing && !credentials && !split && (
               <Button type="button" variant="ghost" size="icon" className="mr-auto text-destructive" aria-label="Delete profile" title="Delete profile" onClick={onDelete}>
                 <Trash2 size={16} />
               </Button>
             )}
             <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>
-            <Button type="submit" value="connect" disabled={!canConnect} variant={credentials ? 'default' : 'outline'}
+            <Button type="submit" value="connect" disabled={!canConnect} variant={credentials || split ? 'default' : 'outline'}
               title={credentials ? undefined : 'Connect without saving'}>
-              {switching ? 'Switch' : split ? 'Connect both' : 'Connect'}
+              {split ? 'Split Connect' : switching ? 'Switch' : 'Connect'}
             </Button>
-            {!credentials && <Button type="submit" value="save" disabled={!canSave}>Save profile</Button>}
+            {!credentials && <Button type="submit" value="save" disabled={!canSave} variant={split ? 'outline' : 'default'}>Save profile</Button>}
           </div>
         </fieldset>
       </form>

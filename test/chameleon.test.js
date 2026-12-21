@@ -7,7 +7,7 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { importProfile, prepareOpenVPN, prepareRouting, buildConfig } = require('../routing');
+const { importProfile, prepareOpenVPN, workerConfig } = require('../routing');
 const { withChameleon } = require('../chameleon');
 
 test('Chameleon requires a checked UDP profile and an exact, unique catalog match', t => {
@@ -26,16 +26,14 @@ test('Chameleon requires a checked UDP profile and an exact, unique catalog matc
   });
   assert.equal(prepareOpenVPN({ profile }).openvpn['tls-crypt-v2'], 'fixture');
   assert.equal(lookup.mock.callCount(), 0);
-  const input = { profile: { ...profile, chameleon: true }, cisco: '', direct: '' };
-  for (const prepare of [prepareOpenVPN, prepareRouting]) {
-    const result = prepare(input);
-    assert.equal(result.openvpn['tls-crypt-v2'], undefined);
-    assert.equal(result.openvpn.cert, 'cert');
-    assert.equal(result.chameleon.port, 51234);
-    assert.ok(!JSON.stringify(result.openvpn).includes(service.obf.key));
-  }
+  const input = { profile: { ...profile, chameleon: true } };
+  const result = prepareOpenVPN(input);
+  assert.equal(result.openvpn['tls-crypt-v2'], undefined);
+  assert.equal(result.openvpn.cert, 'cert');
+  assert.equal(result.chameleon.port, 51234);
+  assert.ok(!JSON.stringify(result.openvpn).includes(service.obf.key));
   entries.push(entries[0]);
-  assert.throws(() => prepareRouting(input), /No matching/);
+  assert.throws(() => prepareOpenVPN(input), /No matching/);
   entries.pop();
   service.obf.port = '65536';
   assert.throws(() => prepareOpenVPN(input), /No matching/);
@@ -71,7 +69,7 @@ test('native Chameleon round-trips control and data frames over loopback and exi
     chameleon: { helper, port: peer.address().port, key: Buffer.concat([key, key]) } };
   await withChameleon(new AbortController(), routing, async () => {
     const { openvpn } = routing;
-    assert.equal(buildConfig(null, openvpn).proxies[0]['interface-name'], 'lo0');
+    assert.equal(workerConfig(openvpn, {}, 'en0').proxies[0]['interface-name'], 'lo0');
     for (const [type, size] of [[7, 14], [5, 22], [4, 31], [4, 255], [6, 63], [9, 1324], [9, 1472]]) {
       const plain = randomBytes(size);
       plain[0] = type << 3;

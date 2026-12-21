@@ -3,7 +3,7 @@ const { isIPv4 } = require('node:net');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { buildConfig, networkScript, routingWatcher } = require('./routing');
+const { workerConfig, networkScript, routerScript } = require('./routing');
 const { withChameleon } = require('./chameleon');
 
 const fieldLimit = 64 * 1024;
@@ -205,60 +205,112 @@ function prepareOpenConnect(session, vpncScript, routing, marker) {
 }
 
 function openVPNInterface(openvpn) {
-  // Resolve the outer VPN before Mihomo installs its own routes. Keep other traffic inside TUN.
   const target = isIPv4(openvpn.server) ? openvpn.server : 'default';
   const route = spawnSync('/sbin/route', ['-n', 'get', target], { encoding: 'utf8', timeout: 1500 });
   return route.status === 0 && /^\s*interface:\s*((?:utun|en)\d+)\s*$/m.exec(route.stdout)?.[1];
 }
 
-function standaloneConfig({ openvpn, onProgress, chameleon }) {
-  const config = buildConfig(null, openvpn);
-  const outer = !chameleon && openVPNInterface(openvpn);
-  if (outer && outer.startsWith('utun')) {
-    config['interface-name'] = outer;
-    config.proxies[0]['interface-name'] = outer;
-    config.tun['auto-detect-interface'] = false;
-    onProgress?.(`Connecting through the existing VPN on ${outer}.`);
-  }
-  return config;
-}
-
-function startTunnel(attempt, session, password, vpncScript, onConnected, routing) {
-  if (/[\r\n\0]/.test(password)) throw new Error('Invalid administrator password.');
-  const start = () => runTunnel(attempt, session, password, vpncScript, onConnected, routing);
-  if (!routing?.chameleon) return start();
-  routing.uplink = openVPNInterface(routing.openvpn);
-  if (!routing.uplink) throw new Error('Chameleon could not find a route to the OpenVPN server.');
-  return withChameleon(attempt, routing, start);
-}
-
-function runTunnel(attempt, session, password, vpncScript, onConnected, routing) {
-  const marker = 'OCGUI_NETWORK_' + randomUUID();
-  const { args, cookie } = session ? prepareOpenConnect(session, vpncScript, routing, marker) : { args: [] };
-  const program = session ? 'OpenConnect' : 'Mihomo';
-  const transport = routing?.openvpn.proto === 'tcp' ? 'TCP' : 'UDP';
-  let sudoLine = password + '\n';
-  let initialLine = (session ? cookie : JSON.stringify(standaloneConfig(routing))) + '\n';
-  if (!session) routing.openvpn = null;
-
-  // The privileged wrapper acknowledges that sudo has stopped reading stdin.
-  // This works for both a password prompt and cached administrator credentials.
-  const sudoPrompt = randomUUID();
+function privileged(script, args, password, initialLine, onLine) {
+  if (!password || /[\r\n\0]/.test(password)) throw new Error('Invalid administrator password.');
+  const prompt = randomUUID();
   const ready = randomUUID();
-  const wrapper = session ? `
-    ready=$1
-    router=$2
-    shift 2
-    printf '%s\\n' "$ready" >&2
+  const child = spawn('/usr/bin/sudo', ['-S', '-p', prompt, '--', '/bin/sh', '-c', script, 'sh', ready, ...args]);
+  child.stdin.on('error', () => {});
+  let preamble = '';
+  let authorized = false;
+  const read = scanLines(line => {
+    if (authorized) onLine(line);
+  });
+  child.stderr.on('data', chunk => {
+    if (!authorized && !child.stdin.writableEnded) {
+      preamble = (preamble + chunk.toString()).slice(-4096);
+      if (preamble.includes(ready)) {
+        authorized = true;
+        child.stdin.write(initialLine + '\n');
+        initialLine = password = preamble = '';
+      } else if (preamble.includes(prompt)) {
+        if (password) child.stdin.write(password + '\n');
+        else {
+          child.failure = 'macOS administrator authentication failed.';
+          child.stdin.end();
+        }
+        password = preamble = '';
+      }
+    }
+    read(chunk);
+  });
+  child.stdout.on('data', scanLines(line => { if (authorized) onLine(line); }));
+  return child;
+}
+
+// Only the router owns system routes. Reloading its rules leaves the VPN processes running.
+class TunnelRouter {
+  constructor(onFailure) {
+    this.onFailure = onFailure;
+  }
+
+  apply(config, executable, password) {
+    if (!this.child && (!password || /[\r\n\0]/.test(password))) throw new Error('Administrator access is required to start routing.');
+    const payload = JSON.stringify(config);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.finish('Timed out applying VPN routes.'), 15000);
+      this.finish = error => {
+        clearTimeout(timer);
+        this.finish = null;
+        if (error) reject(new Error(error));
+        else resolve();
+      };
+      if (this.child) {
+        this.child.stdin.write(JSON.stringify({ payload }) + '\n');
+        return;
+      }
+      let controller = false, tun = false;
+      const child = this.child = privileged(routerScript, [executable], password, payload, line => {
+        if (line.includes('Start TUN listening error') || line.includes('unix listen error') || line === 'OCGUI_REJECTED') {
+          const error = 'Mihomo could not apply the VPN routes.';
+          if (this.finish) this.finish(error);
+          else this.onFailure(error);
+        } else if (line === 'OCGUI_APPLIED') this.finish?.();
+        else if (!this.started) {
+          if (line.includes('RESTful API unix listening at:')) controller = true;
+          if (line.includes('[TUN] Tun adapter listening at:')) tun = true;
+          if (controller && tun) {
+            this.started = true;
+            this.finish?.();
+          }
+        }
+      });
+      child.once('error', () => { child.failure = 'Could not launch Mihomo.'; });
+      this.closed = new Promise(done => child.once('close', () => {
+        const error = child.failure || 'Mihomo stopped routing VPN traffic.';
+        if (this.finish) this.finish(error);
+        else if (!this.stopping) this.onFailure(error);
+        done();
+      }));
+    });
+  }
+
+  stop() {
+    this.stopping = true;
+    this.child?.stdin.end();
+    return this.closed;
+  }
+}
+
+function runTunnel(attempt, session, password, vpncScript, onConnected, routed) {
+  const marker = 'OCGUI_NETWORK_' + randomUUID();
+  const { args, cookie } = prepareOpenConnect(session, vpncScript, routed, marker);
+  const wrapper = `
+    printf '%s\\n' "$1" >&2
+    shift
     IFS= read -r cookie || exit 1
-    LC_ALL=C
-    export LC_ALL
+    export LC_ALL=C
     printf '%s\\n' "$cookie" | "$@" &
     vpn=$!
     unset cookie
     exec 3<&0
     (
-      ${routing ? routingWatcher : 'IFS= read -r stop <&3'}
+      IFS= read -r stop <&3
       kill -TERM "$vpn" 2>/dev/null || exit 0
       /bin/sleep 5 >/dev/null 2>&1 &
       wait $!
@@ -270,159 +322,123 @@ function runTunnel(attempt, session, password, vpncScript, onConnected, routing)
     kill "$watcher" 2>/dev/null
     wait "$watcher" 2>/dev/null
     exit "$result"
-  ` : `
-    router=$2
-    vpn=
-    printf '%s\\n' "$1" >&2
-    exec 3<&0
-    ${routingWatcher}
   `;
-  const child = spawn('/usr/bin/sudo', ['-S', '-p', sudoPrompt, '--', '/bin/sh', '-c',
-    wrapper, 'sh', ready, routing?.executable || '', ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let network, ip, diagnostic;
+  const child = privileged(wrapper, args, password, cookie, line => {
+    if (line.startsWith(marker + ' ')) network = readNetwork(line);
+    if (line === marker + '_FAILED') {
+      child.failure = 'Could not configure the VPN network interface.';
+      child.stdin.end();
+    }
+    const match = /^Configured as ([^, ]+).*, with SSL/.exec(line);
+    if (match) ip = match[1];
+    if (ip && (!routed || network)) child.ready({ network, ip: network?.ip || ip });
+    else diagnostic = startupDiagnostic(line) || diagnostic;
+  });
+  return supervise(attempt, child, onConnected, () => diagnostic || 'OpenConnect exited before the tunnel was ready.');
+}
+
+function readNetwork(line) {
+  const [, tun, uplink, gateway, ip, ...dns] = line.trim().split(/\s+/);
+  if (!isIPv4(ip)) return null;
+  return { tun, uplink, gateway, ip, dns };
+}
+
+function supervise(attempt, child, onConnected, failure) {
   attempt.child = child;
   attempt.stopTunnel = () => child.stdin.end();
-
   return new Promise((resolve, reject) => {
-    let preamble = '';
-    let authorized = false;
     let connected = false;
-    let configured = !session;
-    let sentConfig = false;
-    let listening = false;
-    let healthy = false;
-    let handshakeComplete = false;
-    let retried = false;
-    let openVPNError;
-    let failure;
-    let diagnostic;
-    let drainTimer;
     const timer = setTimeout(() => {
-      failure = routing ? 'Timed out starting the tunnel. Check Mihomo and your OpenVPN profile.' : 'Timed out starting the VPN tunnel.';
+      child.failure = 'Timed out starting the VPN tunnel.';
       attempt.stopTunnel();
     }, 60000);
-    timer.unref();
-
-    child.stdin.on('error', () => {});
-    child.once('error', () => { failure = `Could not launch ${program}.`; });
-
-    const handleSudo = chunk => {
-      if (attempt.signal.aborted || authorized || failure) return;
-      preamble = (preamble + chunk.toString()).slice(-4096);
-      if (preamble.includes(ready)) {
-        authorized = true;
-        sentConfig = !session;
-        if (sentConfig) routing.onProgress?.('Administrator access granted. Starting Mihomo.');
-        child.stdin.write(initialLine);
-        initialLine = '';
-        sudoLine = '';
-        preamble = '';
-      } else if (preamble.includes(sudoPrompt)) {
-        preamble = '';
-        if (sudoLine) {
-          child.stdin.write(sudoLine);
-          sudoLine = '';
-        } else {
-          failure = 'macOS administrator authentication failed.';
-          attempt.stopTunnel();
-        }
-      }
-    };
-    const onLine = line => {
-      if (attempt.signal.aborted || (connected && !routing) || failure) return;
-      if (!authorized) {
-        if (/^sudo:.*(?:incorrect password|try again|authentication failure)/i.test(line)) {
-          diagnostic = 'macOS administrator authentication failed.';
-        } else if (/^sudo:.*(?:not allowed|sudoers|not permitted|terminal is required|password is required)/i.test(line)) {
-          diagnostic = `macOS did not authorize ${program} to start the VPN tunnel.`;
-        }
-        return;
-      }
-      if (/^Configured as .+, with SSL/.test(line)) configured = true;
-      if (routing) {
-        try {
-          if (line.startsWith(marker + ' ') && !sentConfig) {
-            const [, tun, uplink, gateway, ...dns] = line.split(/\s+/);
-            const config = buildConfig(routing.routes, routing.openvpn, { tun, uplink, gateway, dns });
-            child.stdin.write(JSON.stringify(config) + '\n');
-            routing.openvpn = null;
-            sentConfig = true;
-          }
-          if (line === marker + '_FAILED') throw new Error('Could not configure the Cisco network interface.');
-          if (!sentConfig) return;
-          if (line.includes('Start TUN listening error')) throw new Error('Mihomo could not configure TUN and DNS.');
-          if (line.includes('[OpenVPN](OPENVPN) handshake complete:')) {
-            handshakeComplete = true;
-            if (!connected) routing.onProgress?.('OpenVPN handshake complete. Checking HTTPS through the tunnel.');
-          }
-          if (line.includes('[OpenVPN](OPENVPN)') && line.includes('HALT,Too many connections')) {
-            openVPNError = 'OpenVPN server connection limit reached. Disconnect another session or try again later.';
-          }
-          if (line.includes('[TUN] Tun adapter listening at:')) {
-            listening = true;
-            routing.onProgress?.('TUN ready.');
-          }
-          if (line.includes('Health Checked, proxy: OPENVPN,')) {
-            healthy = line.includes('alive: true');
-            if (!healthy && !connected) {
-              // A previous UDP session can still occupy a server slot when switching profiles.
-              if (!handshakeComplete || retried) {
-                throw new Error(openVPNError || (handshakeComplete
-                  ? `OpenVPN ${transport} handshake succeeded, but both HTTPS checks through the tunnel failed. Try the same profile on another network.`
-                  : 'OpenVPN connection failed before the handshake. Check the server and credentials.'));
-              }
-              retried = true;
-              routing.onProgress?.(openVPNError ? 'OpenVPN server connection limit reached. Waiting to retry.'
-                : 'HTTPS check failed. Waiting to retry through the same VPN.');
-            }
-            if (connected) routing.onHealth(healthy);
-          }
-        } catch (error) {
-          failure = error.message;
-          attempt.stopTunnel();
-          return;
-        }
-      }
-      if (!connected && configured && (!routing || (sentConfig && listening && healthy))) {
-        connected = true;
-        clearTimeout(timer);
-        onConnected();
-      } else if (!connected && session) {
-        diagnostic = startupDiagnostic(line) || diagnostic;
-      }
-    };
-    const stdout = scanLines(onLine);
-    const stderr = scanLines(onLine);
-    child.stdout.on('data', chunk => { handleSudo(chunk); stdout(chunk); });
-    child.stderr.on('data', chunk => { handleSudo(chunk); stderr(chunk); });
-
-    let finished = false;
-    const finish = code => {
-      if (finished) return;
-      finished = true;
+    child.ready = details => {
+      if (connected || attempt.signal.aborted || child.failure) return;
+      connected = true;
       clearTimeout(timer);
-      clearTimeout(drainTimer);
-      stdout.flush();
-      stderr.flush();
-      attempt.child = null;
-      attempt.stopTunnel = null;
-      initialLine = '';
-      sudoLine = '';
-      child.stdout.destroy();
-      child.stderr.destroy();
-      if (attempt.signal.aborted) {
-        resolve();
-      } else {
-        const stage = authorized ? `${program} exited before the VPN tunnel was ready`
-          : `The administrator process exited before it could start ${program}`;
-        const fallback = Number.isInteger(code) ? `${stage} (exit ${code}).` : `${stage}.`;
-        reject(new Error(failure || (connected ? 'VPN disconnected.' : diagnostic ||
-          (sentConfig ? 'Mihomo stopped during setup. Check its version and the OpenVPN profile.' : fallback))));
-      }
+      onConnected(details);
     };
-    // A descendant can retain the output pipes. Allow a short drain for the last error.
-    child.once('exit', code => { drainTimer = setTimeout(() => finish(code), 250); });
-    child.once('close', finish);
+    child.stdin.on('error', () => {});
+    child.once('error', () => { child.failure = 'Could not launch the VPN process.'; });
+    child.once('close', () => {
+      clearTimeout(timer);
+      attempt.child = attempt.stopTunnel = null;
+      if (attempt.signal.aborted) resolve();
+      else reject(new Error(child.failure || (connected ? 'VPN disconnected.' : failure())));
+    });
   });
+}
+
+async function runWorker(attempt, routing, onConnected) {
+  const { createServer } = require('node:net');
+  const { once } = require('node:events');
+  const socket = createServer();
+  socket.listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const proxy = { type: 'socks5', server: '127.0.0.1', port: socket.address().port,
+    username: 'vpn', password: randomUUID(), udp: true };
+  socket.close();
+  if (attempt.signal.aborted) return;
+  const transport = routing.openvpn.proto === 'tcp' ? 'TCP' : 'UDP';
+  const config = workerConfig(routing.openvpn, proxy, routing.uplink);
+  routing.openvpn = null;
+  // EOF on the control pipe also stops this unprivileged worker after an app crash.
+  const child = spawn('/bin/sh', ['-c', `
+    umask 077
+    dir=$(/usr/bin/mktemp -d /tmp/ocgui.XXXXXXXX) || exit 1
+    trap '/bin/rm -rf "$dir"' EXIT
+    IFS= read -r config || exit 1
+    exec 3<&0
+    printf '%s\\n' "$config" | "$1" -d "$dir" -f - 3<&- &
+    mi=$!
+    unset config
+    (
+      IFS= read -r stop <&3
+      kill -TERM "$mi" 2>/dev/null || exit 0
+      /bin/sleep 5 >/dev/null 2>&1 &
+      wait $!
+      kill -KILL "$mi" 2>/dev/null
+    ) &
+    reader=$!
+    wait "$mi"
+    kill "$reader" 2>/dev/null
+  `, 'sh', routing.executable]);
+  let listening = false, healthy = false, handshakeComplete = false, retried = false;
+  let ip, openVPNError;
+  const onLine = line => {
+    if (attempt.signal.aborted || child.failure) return;
+    if (line.includes('SOCKS proxy listening at:')) listening = true;
+    if (line.includes('Start SOCKS server error')) child.failure = 'Could not start the local OpenVPN proxy.';
+    if (line.includes('[OpenVPN](OPENVPN) handshake complete:')) {
+      handshakeComplete = true;
+      const address = /prefixes=\[([\d.]+)/.exec(line)?.[1];
+      if (isIPv4(address)) ip = address;
+      routing.onProgress?.('OpenVPN handshake complete. Checking HTTPS through the tunnel.');
+    }
+    if (line.includes('[OpenVPN](OPENVPN)') && line.includes('HALT,Too many connections')) {
+      openVPNError = 'OpenVPN server connection limit reached. Disconnect another session or try again later.';
+    }
+    if (line.includes('Health Checked, proxy: OPENVPN,')) {
+      const alive = line.includes('alive: true');
+      if (healthy) routing.onHealth?.(alive, ip);
+      else if (alive) healthy = true;
+      else if (!handshakeComplete || retried) {
+        child.failure = openVPNError || (handshakeComplete
+          ? `OpenVPN ${transport} handshake succeeded, but both HTTPS checks through the tunnel failed. Try the same profile on another network.`
+          : 'OpenVPN connection failed before the handshake. Check the server and credentials.');
+      } else {
+        retried = true;
+        routing.onProgress?.('HTTPS check failed. Waiting to retry through the same VPN.');
+      }
+    }
+    if (child.failure) child.stdin.end();
+    else if (healthy && listening) child.ready({ proxy, ip });
+  };
+  child.stdout.on('data', scanLines(onLine));
+  child.stderr.on('data', scanLines(onLine));
+  child.stdin.write(JSON.stringify(config) + '\n');
+  return supervise(attempt, child, onConnected, () => 'Mihomo stopped before OpenVPN was ready.');
 }
 
 class AnyConnectAttempt {
@@ -454,9 +470,11 @@ class AnyConnectAttempt {
       if (Buffer.byteLength(session.fields[3]) > cookieLimit) {
         throw new Error('The VPN gateway returned a session cookie too large for OpenConnect.');
       }
-      const password = await promptForPassword(this.signal);
+      let password = await promptForPassword(this.signal);
       if (password && !this.signal.aborted) {
-        await startTunnel(this, session, password, vpncScript, onConnected, config.routing);
+        const running = runTunnel(this, session, password, vpncScript, onConnected, config.routing);
+        password = null;
+        await running;
       }
     } finally {
       this.code = '';
@@ -468,9 +486,12 @@ class AnyConnectAttempt {
   async runOpenVPN(routing, promptForPassword, onConnected) {
     try {
       if (this.signal.aborted) return;
-      const password = await promptForPassword(this.signal);
-      if (password && !this.signal.aborted) {
-        await startTunnel(this, null, password, null, onConnected, routing);
+      if (await promptForPassword(this.signal) && !this.signal.aborted) {
+        routing.uplink ||= openVPNInterface(routing.openvpn);
+        if (!routing.uplink) throw new Error('Could not find a route to the OpenVPN server.');
+        const start = () => runWorker(this, routing, onConnected);
+        if (routing.chameleon) await withChameleon(this, routing, start);
+        else await start();
       }
     } finally {
       routing.openvpn = null;
@@ -503,11 +524,11 @@ class AnyConnectAttempt {
   cancel() {
     this.controller.abort();
     this.code = '';
+    if (this.request) this.emit(null);
     this.request = null;
-    this.emit(null);
     if (this.stopTunnel) this.stopTunnel();
     else this.child?.kill('SIGTERM');
   }
 }
 
-module.exports = { AnyConnectAttempt, validField };
+module.exports = { AnyConnectAttempt, TunnelRouter, validField, readNetwork, scanLines, openVPNInterface };

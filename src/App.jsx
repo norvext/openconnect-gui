@@ -12,6 +12,27 @@ import { Globe2, RefreshCw } from 'lucide-react';
 
 const initialCodeRequest = { kind: 'initial' };
 
+// Expand the old nested exits in memory. Write the new format only on an explicit save.
+function migrateProfiles(profiles) {
+  const exits = [];
+  const names = new Set(profiles.map(p => p.name.toLowerCase()));
+  const result = profiles.map(profile => {
+    const old = profile.routing;
+    if (!Array.isArray(old?.profiles)) return profile;
+    for (const openvpn of old.profiles) {
+      if ([...profiles, ...exits].some(p => p.openvpn?.file === openvpn.file && p.openvpn.hash === openvpn.hash &&
+          !!p.openvpn.chameleon === !!openvpn.chameleon)) continue;
+      let name = openvpn.name;
+      for (let i = 2; names.has(name.toLowerCase()); i++) name = openvpn.name + ' ' + i;
+      names.add(name.toLowerCase());
+      exits.push({ name, protocol: 'openvpn', server: openvpn.server, openvpn });
+    }
+    return { ...profile, routing: { mode: old.enabled ? 'selected' : 'full',
+      addresses: old.cisco || '', direct: old.direct || undefined } };
+  });
+  return result.concat(exits);
+}
+
 function App() {
   const [profiles, setProfiles] = useState(null);
   const [currentStatus, setCurrentStatus] = useState('disconnected');
@@ -28,7 +49,7 @@ function App() {
   const [runningProcessesCount, setRunningProcessesCount] = useState(0);
   const [initialAuthConfig, setInitialAuthConfig] = useState(null);
   const [vpnAuthentication, setVpnAuthentication] = useState(null);
-  const [activeProfile, setActiveProfile] = useState(null);
+  const [tunnels, setTunnels] = useState([]);
   const [stopping, setStopping] = useState(false);
   const [pending, setPending] = useState(null);
   const [connectionStarting, setConnectionStarting] = useState(false);
@@ -50,20 +71,18 @@ function App() {
       await loadProfiles();
 
       // Get initial status
-      const status = await window.electronAPI.getStatus();
-      setCurrentStatus(status);
+      applyStatus(await window.electronAPI.getStatus());
     };
 
     init();
 
     // Setup IPC listeners
-    window.electronAPI.onStatusChanged((status) => {
+    function applyStatus({ status, tunnels }) {
       setCurrentStatus(status);
-      if (status === 'disconnected') setActiveProfile(null);
-      if (status === 'connected' || status === 'disconnected') {
-        setVpnAuthentication(null);
-      }
-    });
+      setTunnels(tunnels);
+      if (!tunnels.some(t => t.status === 'connecting')) setVpnAuthentication(null);
+    }
+    window.electronAPI.onStatusChanged(applyStatus);
 
     window.electronAPI.onLogMessage((log) => {
       addLog(log.message, log.type);
@@ -80,7 +99,7 @@ function App() {
   const loadProfiles = async () => {
     const result = await window.electronAPI.loadProfiles();
     if (result.success && Array.isArray(result.profiles)) {
-      setProfiles(result.profiles);
+      setProfiles(migrateProfiles(result.profiles));
     } else {
       showAlert(`Failed to load profiles: ${result.error || 'Invalid profile file'}`, 'error');
     }
@@ -91,10 +110,9 @@ function App() {
       const result = await window.electronAPI.saveProfiles(newProfiles);
       if (!result.success) throw new Error(result.error);
       setProfiles(newProfiles);
-      return true;
+      return null;
     } catch (error) {
-      showAlert(`Failed to save profiles: ${error.message}`, 'error');
-      return false;
+      return `Failed to save profiles: ${error.message}`;
     }
   };
 
@@ -122,11 +140,8 @@ function App() {
     setAlert((prev) => ({ ...prev, show: false }));
   };
 
-  const startConnection = ({ config, profile }) => {
-    setActiveProfile(profile);
-    setCurrentServerUrl(config.server);
+  const startConnection = config => {
     const reportFailure = (message) => {
-      setActiveProfile(null);
       showAlert(message, 'error');
       addLog(message, 'error');
     };
@@ -136,6 +151,7 @@ function App() {
     window.electronAPI.connectVPN(config)
       .then((result) => {
         if (result.success) {
+          setCurrentServerUrl(config.server);
           addLog('Connection initiated...', 'info');
         } else {
           reportFailure(`Connection failed: ${result.error}`);
@@ -145,22 +161,20 @@ function App() {
       .finally(() => setConnectionStarting(false));
   };
 
-  const handleConnect = (config, profile) => {
-    const request = { config, profile };
-    if (config.authenticationMethod === '2fa') setInitialAuthConfig(request);
-    else connectOrSwitch(request);
+  const handleConnect = config => {
+    if (config.authenticationMethod === '2fa') setInitialAuthConfig(config);
+    else connectOrSwitch(config);
   };
 
-  const connectOrSwitch = request => {
-    if (currentStatus === 'connected' || currentStatus === 'reconnecting') handleDisconnect(request);
-    else startConnection(request);
+  const connectOrSwitch = config => {
+    if (!config.split && tunnels.length) handleDisconnect(config);
+    else startConnection(config);
   };
 
   const replyToInitialRequest = (action, value) => {
     setInitialAuthConfig(null);
     if (action === 'code') {
-      const { config, profile } = initialAuthConfig;
-      connectOrSwitch({ config: { ...config, code: value }, profile });
+      connectOrSwitch({ ...initialAuthConfig, code: value });
     }
     return { success: true };
   };
@@ -170,14 +184,14 @@ function App() {
     return window.electronAPI.respondVpnAuthentication({ attemptId, requestId, action, value });
   };
 
-  const handleDisconnect = async (next = null) => {
+  const handleDisconnect = async (next = null, id) => {
     setStopping(true);
-    const canceling = currentStatus === 'connecting';
+    const canceling = tunnels.some(t => (!id || t.id === id) && t.status === 'connecting');
     addLog(canceling ? 'Canceling sign-in...' : 'Disconnecting...', 'info');
     try {
-      const result = await window.electronAPI.disconnectVPN();
+      const result = await window.electronAPI.disconnectVPN(id);
       if (result.success) {
-        setPending({ next });
+        setPending({ next, id });
       } else {
         setStopping(false);
         showAlert(`${canceling ? 'Cancellation' : 'Disconnect'} failed: ${result.error}`, 'error');
@@ -191,7 +205,7 @@ function App() {
   // A successful disconnect request only signals the process. Wait for its exit.
   useEffect(() => {
     if (!pending) return;
-    if (currentStatus === 'disconnected') {
+    if (pending.id ? !tunnels.some(t => t.id === pending.id) : !tunnels.length) {
       setPending(null);
       setStopping(false);
       if (pending.next) startConnection(pending.next);
@@ -203,7 +217,7 @@ function App() {
       showAlert('Timed out waiting for the VPN to disconnect.', 'error');
     }, 15000);
     return () => clearTimeout(timer);
-  }, [pending, currentStatus]);
+  }, [pending, tunnels]);
 
   const fetchIpAddress = async () => {
     ipRequest.current?.abort();
@@ -236,7 +250,7 @@ function App() {
       clearTimeout(timer);
       ipRequest.current?.abort();
     };
-  }, [currentStatus]);
+  }, [currentStatus, tunnels.length]);
 
   useEffect(() => {
     content.current.scrollTop = 0;
@@ -260,7 +274,6 @@ function App() {
               <div role="status" className="flex min-w-0 items-center gap-2 text-[13px] font-medium">
                 <span className={`h-2 w-2 shrink-0 rounded-full ring-4 ${status === 'connected' ? 'bg-emerald-500 ring-emerald-100' : 'bg-slate-400 ring-slate-200'}`} />
                 <span className="capitalize">{stopping ? 'Disconnecting' : status}</span>
-                {status !== 'disconnected' && activeProfile && <span className="truncate text-muted-foreground">· {activeProfile.name}</span>}
               </div>
             ) : <h1 className="text-[28px] font-bold tracking-tight">{views[currentView].label}</h1>}
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -281,7 +294,7 @@ function App() {
           <div hidden={!['connection', 'routing'].includes(currentView)}>
             <ConnectionForm
               currentView={currentView}
-              activeProfile={status === 'disconnected' ? null : activeProfile}
+              tunnels={tunnels}
               onViewChange={setCurrentView}
               profiles={profiles}
               status={status}
@@ -290,7 +303,7 @@ function App() {
               addLog={addLog}
               saveProfiles={saveProfiles}
               onConnect={handleConnect}
-              onDisconnect={() => handleDisconnect()}
+              onDisconnect={id => handleDisconnect(null, id)}
               connectionStarting={connectionStarting || stopping}
             >
               <BasicLogs logs={logs} onViewAllLogs={() => setCurrentView('logs')} />

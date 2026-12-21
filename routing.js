@@ -16,82 +16,93 @@ function validDomain(name) {
     name.split('.').every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part));
 }
 
-function parseRules(routes) {
+function parseRules(tunnels) {
   const rules = [];
   const seen = new Set();
-  for (const [list, target] of [[routes.cisco, 'CISCO'], [routes.direct, 'BYPASS']]) {
-    if (typeof list !== 'string' || list.length > 32768) throw new Error('Invalid or oversized rule list.');
-    for (const value of list.trim().toLowerCase().split(/\s+/).filter(Boolean)) {
-      const [ip] = value.split('/');
-      if (isIPv4(ip)) {
-        if (target !== 'CISCO' || !/^[\d.]+(?:\/(?:[1-9]|[12]\d|3[0-2]))?$/.test(value)) {
-          throw new Error('Invalid IPv4 rule. Use an address or a Cisco subnet with prefix 1–32.');
+  let fallback = 'BYPASS';
+  for (const { routing, target } of tunnels) {
+    if (!routing || routing.mode === 'full') {
+      if (fallback !== 'BYPASS') throw new Error('Only one full tunnel can be active. Choose specific addresses for one profile.');
+      fallback = target;
+      continue;
+    }
+    if (routing.mode !== 'selected' || typeof routing.addresses !== 'string' || !routing.addresses.trim()) {
+      throw new Error('Enter at least one address for the tunnel.');
+    }
+    for (const [list, destination] of [[routing.addresses, target], [routing.direct ?? '', 'BYPASS']]) {
+      if (typeof list !== 'string' || list.length > 32768) throw new Error('Invalid or oversized rule list.');
+      for (const value of list.trim().toLowerCase().split(/\s+/).filter(Boolean)) {
+        const [ip, prefix = '32'] = value.split('/');
+        let type, address;
+        if (isIPv4(ip)) {
+          if (!/^[\d.]+(?:\/(?:[1-9]|[12]\d|3[0-2]))?$/.test(value)) {
+            throw new Error('Invalid IPv4 rule. Use an address or a subnet with prefix 1–32.');
+          }
+          const bits = ip.split('.').reduce((n, octet) => (n << 8) | Number(octet), 0);
+          const base = bits & (-1 << (32 - Number(prefix)));
+          address = [24, 16, 8, 0].map(shift => (base >>> shift) & 255).join('.') + '/' + prefix;
+          type = 'IP-CIDR';
+        } else {
+          const suffix = value.startsWith('*.');
+          address = suffix ? value.slice(2) : value;
+          if (!validDomain(address)) throw new Error('Invalid domain rule. Use example.org or *.example.org.');
+          type = suffix ? 'DOMAIN-SUFFIX' : 'DOMAIN';
         }
-        rules.push(['IP-CIDR', value.includes('/') ? value : ip + '/32', target]);
-      } else {
-        const suffix = value.startsWith('*.');
-        const domain = suffix ? value.slice(2) : value;
-        if (!validDomain(domain)) throw new Error('Invalid domain rule. Use example.org or *.example.org.');
-        if (seen.has(value)) {
-          throw new Error('Duplicate domain rule. Remove repeated names from the two lists.');
-        }
-        seen.add(value);
-        rules.push([suffix ? 'DOMAIN-SUFFIX' : 'DOMAIN', domain, target]);
+        const key = type + ',' + address;
+        if (seen.has(key)) throw new Error('Duplicate routing rule. Remove repeated addresses from the profiles.');
+        seen.add(key);
+        rules.push([type, address, destination]);
       }
     }
   }
-  // A named exception takes precedence over its parent domain and over resolved IPs.
   const priority = { DOMAIN: 0, 'DOMAIN-SUFFIX': 1, 'IP-CIDR': 2 };
-  return rules.sort(([typeA, a], [typeB, b]) => priority[typeA] - priority[typeB] ||
-    (typeA === 'DOMAIN-SUFFIX' ? b.split('.').length - a.split('.').length : 0));
+  rules.sort(([typeA, a], [typeB, b]) => priority[typeA] - priority[typeB] ||
+    (typeA === 'IP-CIDR' ? Number(b.split('/')[1]) - Number(a.split('/')[1]) : b.split('.').length - a.split('.').length));
+  return { rules, fallback };
 }
 
-function buildConfig(routes, openvpn, network) {
-  const { tun, uplink, gateway, dns } = network || {};
-  if (network && (!/^utun\d+$/.test(tun) || !/^en\d+$/.test(uplink) || !isIPv4(gateway))) {
-    throw new Error('Split tunneling requires a Cisco IPv4 gateway and a Wi-Fi or Ethernet interface.');
-  }
-  const rules = network ? parseRules(routes) : [];
-  const policy = Object.create(null);
-  const bypass = [network ? 'udp://1.1.1.1#BYPASS' : 'udp://1.1.1.1#DIRECT'];
-  for (const [type, domain, target] of rules) {
-    if (type === 'IP-CIDR') continue;
-    if (target === 'CISCO' && (!dns.length || !dns.every(isIPv4))) {
-      throw new Error('Cisco domain rules need IPv4 DNS servers from the gateway.');
+function tunnelConfig(tunnels, uplink) {
+  const { rules, fallback } = parseRules(tunnels);
+  const proxies = [{ name: 'BYPASS', type: 'direct', 'interface-name': uplink }];
+  const excluded = [];
+  const resolvers = { BYPASS: ['udp://1.1.1.1#BYPASS'] };
+  for (const { target, network, proxy } of tunnels) {
+    if (network) {
+      const { tun, gateway, dns } = network;
+      if (!/^utun\d+$/.test(tun) || !/^en\d+$/.test(uplink) || !isIPv4(gateway)) {
+        throw new Error('Routing requires an IPv4 gateway and a Wi-Fi or Ethernet interface.');
+      }
+      if (dns.length && !dns.every(isIPv4)) throw new Error('Invalid VPN DNS servers.');
+      if (!dns.length && rules.some(([type, , to]) => type !== 'IP-CIDR' && to === target)) {
+        throw new Error('Domain rules need IPv4 DNS servers from the VPN gateway.');
+      }
+      excluded.push(gateway + '/32');
+      proxies.push({ name: target, type: 'direct', 'interface-name': tun });
+      if (dns.length) resolvers[target] = dns.map(ip => 'udp://' + ip + '#' + target);
+    } else {
+      if (!proxy) throw new Error('VPN interface is unavailable.');
+      proxies.push({ ...proxy, name: target, 'interface-name': 'lo0' });
     }
-    policy[type === 'DOMAIN' ? domain : '+.' + domain] = target === 'CISCO'
-      ? dns.map(ip => 'udp://' + ip + '#CISCO') : bypass;
+    resolvers[target] ??= ['udp://1.1.1.1#' + target, 'udp://9.9.9.9#' + target];
+  }
+  const policy = Object.create(null);
+  for (const [type, domain, target] of rules) {
+    if (type !== 'IP-CIDR') policy[type === 'DOMAIN' ? domain : '+.' + domain] = resolvers[target];
   }
   return {
-    mode: 'rule',
-    'log-level': 'debug',
-    'interface-name': uplink,
-    ipv6: true,
+    mode: 'rule', 'log-level': 'info', 'interface-name': uplink, ipv6: true,
     tun: {
-      enable: true, stack: 'system', 'auto-route': true, 'auto-detect-interface': !network,
-      'route-exclude-address': network ? [gateway + '/32'] : [],
+      enable: true, stack: 'system', 'auto-route': true, 'auto-detect-interface': !uplink,
+      'route-exclude-address': [...new Set(excluded)],
       'dns-mode': 'native', 'dns-hijack': ['any:53', 'tcp://any:53']
     },
     dns: {
       enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'fake-ip-range': '198.18.0.1/16',
-      'proxy-server-nameserver': bypass,
-      'nameserver-policy': policy,
-      nameserver: ['udp://1.1.1.1#OPENVPN', 'udp://9.9.9.9#OPENVPN']
+      'proxy-server-nameserver': resolvers.BYPASS,
+      'nameserver-policy': policy, nameserver: resolvers[fallback]
     },
-    proxies: [
-      ...(network ? [
-        { name: 'CISCO', type: 'direct', 'interface-name': tun },
-        { name: 'BYPASS', type: 'direct', 'interface-name': uplink }
-      ] : []),
-      { ...openvpn, name: 'OPENVPN', type: 'openvpn', 'interface-name': openvpn.server === '127.0.0.1' ? 'lo0' : uplink,
-        'ip-version': 'ipv4', udp: true }
-    ],
-    // Mihomo connects OpenVPN lazily. Exercise the actual exit before reporting Connected.
-    'proxy-groups': [{
-      name: 'Health', type: 'url-test', proxies: ['OPENVPN'], lazy: false,
-      url: 'https://1.1.1.1/cdn-cgi/trace', interval: 30, timeout: 20000
-    }],
-    rules: ['IP-CIDR6,::/0,REJECT,no-resolve', ...rules.map(rule => rule.join(',')), 'MATCH,OPENVPN']
+    proxies,
+    rules: ['IP-CIDR6,::/0,REJECT,no-resolve', ...rules.map(rule => rule.join(',')), 'MATCH,' + fallback]
   };
 }
 
@@ -215,10 +226,21 @@ function prepareOpenVPN({ profile, username, password }) {
   return { openvpn };
 }
 
-function prepareRouting(input) {
-  const routes = { cisco: input.cisco, direct: input.direct };
-  parseRules(routes);
-  return { routes, ...prepareOpenVPN(input) };
+function workerConfig(openvpn, proxy, uplink) {
+  return {
+    mode: 'rule', 'log-level': 'debug',
+    'socks-port': proxy.port, 'bind-address': '127.0.0.1', 'allow-lan': false,
+    authentication: [proxy.username + ':' + proxy.password],
+    'interface-name': uplink,
+    dns: { enable: true, ipv6: false, nameserver: ['udp://1.1.1.1#OPENVPN', 'udp://9.9.9.9#OPENVPN'], 'proxy-server-nameserver': ['1.1.1.1'] },
+    proxies: [{ ...openvpn, name: 'OPENVPN', type: 'openvpn', 'ip-version': 'ipv4', udp: true,
+      'interface-name': openvpn.server === '127.0.0.1' ? 'lo0' : uplink }],
+    'proxy-groups': [{
+      name: 'Health', type: 'url-test', proxies: ['OPENVPN'], lazy: false,
+      url: 'https://1.1.1.1/cdn-cgi/trace', interval: 30, timeout: 20000
+    }],
+    rules: ['MATCH,OPENVPN']
+  };
 }
 
 // This replaces vpnc-script for split sessions. The scoped route belongs to
@@ -234,37 +256,45 @@ const networkScript = `
   [ -n "$uplink" ] || fail
   /sbin/ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$mtu" up || fail
   /sbin/route -n add -inet -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null || fail
-  printf '\\nOCGUI_NETWORK %s %s %s %s\\n' "$TUNDEV" "$uplink" "$VPNGATEWAY" "$INTERNAL_IP4_DNS" >&2
+  printf '\\nOCGUI_NETWORK %s %s %s %s %s\\n' "$TUNDEV" "$uplink" "$VPNGATEWAY" "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_DNS" >&2
 `;
 
-// fd 3 is the GUI's control pipe. EOF on app exit must stop both children.
-// Keep the profile, keys and passwords off disk and out of the command line.
-const routingWatcher = `
-  dir= mi= stopper=
+// The controller is reachable only inside sudo's private directory. Never put
+// profiles, credentials or control requests in shell arguments or files.
+const routerScript = `
+  umask 077
+  dir=$(/usr/bin/mktemp -d /tmp/ocgui.XXXXXXXX) || exit 1
   cleanup() {
-    if [ -n "$stopper" ]; then kill "$stopper" 2>/dev/null; fi
+    if [ -n "$reader" ]; then kill "$reader" 2>/dev/null; fi
     if [ -n "$mi" ]; then kill -TERM "$mi" 2>/dev/null; wait "$mi" 2>/dev/null; fi
-    if [ -n "$dir" ]; then /bin/rm -rf "$dir"; fi
+    /bin/rm -rf "$dir"
   }
   trap cleanup EXIT
   trap 'exit 0' TERM INT HUP
-  if IFS= read -r config <&3; then
-    umask 077
-    dir=$(/usr/bin/mktemp -d /tmp/ocgui.XXXXXXXX) || { if [ -n "$vpn" ]; then kill -TERM "$vpn"; fi; exit 1; }
-    printf '%s\\n' "$config" | "$router" -d "$dir" -f - 3<&- &
-    mi=$!
-    unset config
-    (
-      IFS= read -r stop <&3
-      kill -TERM "$mi" 2>/dev/null || exit 0
-      /bin/sleep 5 >/dev/null 2>&1 &
-      wait $!
-      kill -KILL "$mi" 2>/dev/null
-    ) &
-    stopper=$!
-    wait "$mi"
-    mi=
-  fi
+  printf '%s\\n' "$1" >&2
+  IFS= read -r config || exit 1
+  exec 3<&0
+  printf '%s\\n' "$config" | "$2" -d "$dir" -ext-ctl-unix "$dir/control" -f - 3<&- &
+  mi=$!
+  unset config
+  (
+    while IFS= read -r body <&3; do
+      if printf '%s' "$body" | /usr/bin/curl -q -fs --max-time 10 --noproxy '*' --unix-socket "$dir/control" \\
+        -X PUT -H 'Content-Type: application/json' --data-binary @- -o /dev/null http://localhost/configs; then
+        echo OCGUI_APPLIED
+      else
+        echo OCGUI_REJECTED
+      fi
+    done
+    kill -TERM "$mi" 2>/dev/null || exit 0
+    /bin/sleep 5 >/dev/null 2>&1 &
+    wait $!
+    kill -KILL "$mi" 2>/dev/null
+  ) &
+  reader=$!
+  wait "$mi"
+  mi=
 `;
 
-module.exports = { buildConfig, parseOpenVPN, importProfile, prepareOpenVPN, prepareRouting, supportedMihomo, networkScript, routingWatcher };
+module.exports = { parseRules, tunnelConfig, workerConfig, parseOpenVPN, importProfile, prepareOpenVPN,
+  supportedMihomo, networkScript, routerScript };

@@ -7,22 +7,15 @@ import { ShieldAlert } from 'lucide-react';
 
 function PasswordPrompt() {
   const [password, setPassword] = useState('');
-  const { ipcRenderer } = window.require('electron');
+  const [remember, setRemember] = useState(false);
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    ipcRenderer.send('sudo-password-entered', password);
+    window.submitAdministratorPassword(password, remember);
+    setPassword('');
   };
 
-  const handleCancel = () => {
-    ipcRenderer.send('sudo-password-entered', null);
-  };
-
-  const handleKeyPress = (e) => {
-    if (e.key === 'Enter') {
-      handleSubmit(e);
-    }
-  };
+  const handleCancel = () => window.submitAdministratorPassword(null, false);
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background p-6">
@@ -31,9 +24,9 @@ function PasswordPrompt() {
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border-2 border-foreground">
             <ShieldAlert className="h-6 w-6" />
           </div>
-          <CardTitle className="text-center">Administrator Password Required</CardTitle>
+          <CardTitle className="text-center">Administrator password</CardTitle>
           <CardDescription className="text-center">
-            OpenConnect requires administrator privileges to create VPN connection.
+            Enter your Mac login password to set up VPN routing.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -46,10 +39,22 @@ function PasswordPrompt() {
                 placeholder="Enter your password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                onKeyPress={handleKeyPress}
+                autoComplete="off"
+                required
+                onKeyDown={e => { if (e.key === 'Escape') handleCancel(); }}
                 autoFocus
               />
             </div>
+            <label className="flex cursor-pointer items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+                checked={remember} onChange={e => setRemember(e.target.checked)} />
+              <span>
+                Remember for this session
+                <span className="mt-1 block text-xs leading-4 text-muted-foreground">
+                  For VPN connections only. Cleared when you lock your Mac, put it to sleep or quit the app.
+                </span>
+              </span>
+            </label>
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" onClick={handleCancel}>
                 Cancel

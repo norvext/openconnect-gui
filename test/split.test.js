@@ -46,7 +46,8 @@ async function session(t, mode) {
     trap 'echo stopped > "$FAKE/mi.stop"; exit 0' TERM
     cat > "$FAKE/input.json"
     echo "$$" > "$FAKE/mi.pid"
-    echo '[TUN] Tun adapter listening at: utun8'
+    echo 'SOCKS proxy listening at: 127.0.0.1:1234'
+    if [ "$MODE" != openvpn-fail ]; then echo '[OpenVPN](OPENVPN) handshake complete: prefixes=[10.0.1.4/24]'; fi
     if [ "$MODE" = openvpn-no-traffic ]; then
       echo '[OpenVPN](OPENVPN) handshake complete: prefixes=[]'
       echo 'Health Checked, proxy: OPENVPN, alive: false'
@@ -78,7 +79,7 @@ async function session(t, mode) {
       file = args.shift();
       assert.ok(['/bin/bash', '/bin/sh'].includes(file));
       assert.equal(args.includes(fs.realpathSync(oc)), !standalone);
-      assert.ok(args.includes(mihomo));
+      assert.ok(!args.includes(mihomo));
       assert.doesNotMatch(args.join(' '), /test-cookie|dummy-password|private-key/);
       const script = args.indexOf('--script') + 1;
       if (standalone) assert.equal(script, 0);
@@ -87,6 +88,10 @@ async function session(t, mode) {
         args[script] = args[script].replaceAll('/sbin/', '"$FAKE/bin/"');
         assert.doesNotMatch(args[script], /\/sbin\//);
       }
+    } else if (standalone) {
+      assert.equal(file, '/bin/sh');
+      assert.ok(args.includes(mihomo));
+      assert.doesNotMatch(args.join(' '), /dummy-password|private-key/);
     } else {
       assert.ok(!standalone);
       assert.equal(file, helper);
@@ -97,7 +102,7 @@ async function session(t, mode) {
   const { AnyConnectAttempt } = require('../anyconnect');
   const attempt = new AnyConnectAttempt(() => {});
   let connected = false;
-  const onConnected = () => { connected = true; };
+  const onConnected = details => { connected = details; };
   const running = standalone ? attempt.runOpenVPN({
     executable: mihomo, openvpn: { server: '192.0.2.20', proto: 'udp', key: 'private-key', password: 'dummy-password' },
     onProgress: message => progress.push(message)
@@ -105,47 +110,35 @@ async function session(t, mode) {
     executables: [oc], server: 'https://corp.example', authgroup: '', serverCert: '',
     username: 'user', password: 'dummy-password', code: mode === 'password' ? '' : '123456',
     passwordOnly: mode === 'password',
-    routing: { executable: mihomo, routes: { cisco: '*.corp.example', direct: 'bank.example' },
-      openvpn: { key: 'private-key' } }
+    routing: true
   }, async () => 'admin', 'vpnc-script', onConnected);
   running.catch(() => {});
   t.after(async () => { attempt.cancel(); await running.catch(() => {}); });
   const timeout = setTimeout(() => attempt.cancel(), 3500);
   t.after(() => clearTimeout(timeout));
   const read = file => fs.readFileSync(path.join(dir, file), 'utf8').trim();
-  return { attempt, running, read, progress, connected: () => connected };
+  return { attempt, running, read, progress, connected: () => !!connected, details: () => connected };
 }
 
-test('waits for the OpenVPN probe and closes both children on disconnect', async t => {
+test('password sign-in exposes only the marked scoped interface to the shared router', async t => {
   const s = await session(t, 'password');
   for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
   assert.equal(s.connected(), true);
   assert.equal(s.read('method'), 'P');
   assert.match(s.read('ifconfig'), /^utun7 inet 10\.0\.0\.2 /);
   assert.equal(s.read('route'), '-n add -inet -ifscope utun7 default -interface utun7');
-  const config = JSON.parse(s.read('input.json'));
-  assert.equal(config.proxies[2].key, 'private-key');
-  assert.equal(config.proxies[0]['interface-name'], 'utun7');
+  assert.deepEqual(s.details().network, { tun: 'utun7', uplink: 'en0', gateway: '192.0.2.1', ip: '10.0.0.2', dns: ['10.0.0.53'] });
   s.attempt.cancel();
   await s.running;
   assert.equal(s.read('oc.stop'), 'stopped');
-  assert.equal(s.read('mi.stop'), 'stopped');
 });
 
-test('Mihomo failure before a successful probe stops Cisco without reporting Connected', async t => {
-  const s = await session(t, 'fail');
-  await assert.rejects(s.running, /Mihomo/);
-  assert.equal(s.read('method'), 'I');
-  assert.equal(s.connected(), false);
-  assert.equal(s.read('oc.stop'), 'stopped');
-});
-
-test('unexpected Cisco exit does not leave Mihomo running', async t => {
+test('unexpected Cisco exit is reported to the session owner', async t => {
   const s = await session(t, '2fa');
   for (let i = 0; i < 100 && !s.connected(); i++) await Promise.race([s.running, delay(25)]);
+  assert.equal(s.read('method'), 'I');
   process.kill(Number(s.read('oc.pid')), 'SIGTERM');
   await assert.rejects(s.running, /disconnected/);
-  assert.equal(s.read('mi.stop'), 'stopped');
 });
 
 test('standalone OpenVPN runs only Mihomo, sends secrets via stdin and stops on cancel', async t => {
@@ -156,9 +149,12 @@ test('standalone OpenVPN runs only Mihomo, sends secrets via stdin and stops on 
   assert.deepEqual(config.proxies.map(p => p.name), ['OPENVPN']);
   assert.equal(config.proxies[0].key, 'private-key');
   assert.equal(config.proxies[0].password, 'dummy-password');
-  assert.equal(config.tun['auto-detect-interface'], true);
-  assert.deepEqual(config.rules, ['IP-CIDR6,::/0,REJECT,no-resolve', 'MATCH,OPENVPN']);
-  assert.ok(config.dns.nameserver.every(server => server.endsWith('#OPENVPN')));
+  assert.equal(config.tun, undefined);
+  assert.equal(config['allow-lan'], false);
+  assert.equal(config['socks-port'], s.details().proxy.port);
+  assert.deepEqual(config.authentication, ['vpn:' + s.details().proxy.password]);
+  assert.equal(s.details().ip, '10.0.1.4');
+  assert.deepEqual(config.rules, ['MATCH,OPENVPN']);
   s.attempt.cancel();
   await s.running;
   assert.equal(s.read('mi.stop'), 'stopped');
@@ -171,9 +167,6 @@ test('keeps the OpenVPN transport on the existing VPN when starting a second TUN
   const config = JSON.parse(s.read('input.json'));
   assert.equal(config['interface-name'], 'utun5');
   assert.equal(config.proxies[0]['interface-name'], 'utun5');
-  assert.equal(config.tun['auto-detect-interface'], false);
-  assert.deepEqual(config.tun['route-exclude-address'], []);
-  assert.match(s.progress.join(' '), /utun5.*TUN ready/);
   assert.doesNotMatch(s.progress.join(' '), /private-key|dummy-password|192\.0\.2\.20/);
 });
 

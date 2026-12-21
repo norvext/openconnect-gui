@@ -19,7 +19,7 @@ Running OpenConnect processes, with a Kill button that asks for your sudo passwo
 
 - Connects with a username and password over seven protocols: AnyConnect (Cisco), Juniper Network Connect, GlobalProtect (Palo Alto), Pulse Connect Secure, F5 Big-IP, Fortinet and Array Networks.
 - Supports manually entered 2FA codes for Cisco AnyConnect.
-- Connects to an OpenVPN server through Mihomo, independently or alongside AnyConnect.
+- Connects to OpenVPN through Mihomo. Each profile can carry all traffic or only selected addresses.
 - Manages saved connection profiles in a searchable gallery.
 - Shows your public IP before and after connecting (looked up from ipify.org).
 - Shows connection events and streams OpenConnect output for password-only connections. The Connection tab shows the last 10 log entries.
@@ -38,7 +38,7 @@ Running OpenConnect processes, with a Kill button that asks for your sudo passwo
    brew install openconnect
    ```
 
-For OpenVPN alone, install Mihomo 1.19.35 or later with `brew install mihomo`. Leave its background service off. OpenConnect uses `expect`, which ships with macOS. Both clients require administrator privileges to set up a tunnel.
+For OpenVPN, address rules or Split Connect, install Mihomo 1.19.35 or later with `brew install mihomo`. Leave its background service off. OpenConnect uses `expect`, which ships with macOS. Both clients require administrator privileges to set up a tunnel.
 
 ### First launch
 
@@ -66,6 +66,12 @@ Use the sidebar to switch between Connection, Routing, Logs, Diagnostics and Pro
 2. Click **Connect** or press Enter in the password field. With `2FA`, enter your code in the first dialog and follow any verification instructions from the gateway. The app asks for your macOS password when it is ready to start the tunnel with `sudo`.
 3. The status changes from Disconnected to Connecting to Connected. The public IP in the header updates automatically. Click the refresh icon to check it again.
 
+### Reuse the administrator password
+
+Check **Remember for this session** in the macOS password window to switch servers or add a second tunnel without retyping your Mac password. This is optional and off by default. The app keeps an encrypted copy in memory for VPN connections only. Use **Forget administrator password** in the menu bar icon to clear it while staying connected.
+
+Locking your Mac, switching users, sleep or quitting clears the copy. A failed connection attempt after requesting administrator access also clears it. Closing the main window leaves the app running in the menu bar. VPN sign-in, 2FA, deleting routes and stopping processes manually still use their usual prompts.
+
 ### Profiles
 
 Choose **New profile**, enter a name and settings, then click **Save profile**. Use **Connect** for a one-time connection without saving. Search by name, server or protocol. Click the pencil to edit or rename a profile. The trash button in the editor removes the profile after confirmation.
@@ -86,7 +92,7 @@ If another VPN already routes traffic to the OpenVPN server through a macOS `utu
 
 #### hidemy.name Chameleon
 
-To use Chameleon, import a hidemy.name OpenVPN UDP profile with a single IPv4 endpoint and embedded certificates. Select **hidemy.name Chameleon** in the profile editor or under the selected exit in **Routing**, then save the profile. The choice applies to that file. Replacing the file resets the option.
+To use Chameleon, import a hidemy.name OpenVPN UDP profile with a single IPv4 endpoint and embedded certificates. Select **hidemy.name Chameleon** in the profile editor, then save the profile. The choice applies to that file. Replacing the file resets the option.
 
 The hidemy.name app can stay closed. OpenConnect VPN reads the local server catalog saved by hidemy.name for macOS 2.2.6. The original server address and port must match exactly one catalog entry. If the entry is missing, refresh the catalog in hidemy.name or import an updated profile. The app will not retry using ordinary UDP.
 
@@ -94,26 +100,22 @@ Chameleon uses the provider's separate `maskUDP` port in place of the regular `t
 
 ### Split tunneling with Mihomo
 
-One AnyConnect connection can share a session with a selected OpenVPN exit. If the app does not include [Mihomo](https://github.com/MetaCubeX/mihomo/releases), install it with `brew install mihomo` (1.19.35 or later). Leave its background service off. Split mode uses the native AnyConnect authentication helper for both password and 2FA sign-in.
+Each profile starts in **Full tunnel** mode. To limit a profile, choose it in **Routing**, select **Specific addresses** and click **Save routing**. The same choices are available in the profile editor.
 
-1. In **Connection**, create or edit a Cisco AnyConnect profile and click **Split tunneling**.
-2. In **Routing**, import one or more trusted `.ovpn` files and select a server. Import enables **Use Mihomo**. For HideMyName, choose the download with keys embedded in each file.
-3. Enter one rule per line. An exact name takes priority over a suffix, then the most specific suffix wins. IPv4 rules follow the domain rules.
+1. Enter one domain, IPv4 address or subnet per line. For example, use `*.corp.example`, `10.20.0.0/16` and `10.8.1.4`. A wildcard covers the domain itself and its subdomains. Exact names take precedence, then the most specific suffix, then the longest IPv4 prefix.
+2. In **Connection**, click **Connect** on either profile and **Split Connect** on the other. Only one profile can handle all remaining traffic. If both use Full tunnel, enter addresses for the second profile. Use **Save profile** to keep those changes or **Split Connect** to use them once.
+3. Check each profile’s protocol, assigned VPN IP and status at the top of **Connection**. The public IP in the header is the address seen by ipify for that request.
+4. Click **Disconnect** on one tunnel to keep the other running, or **Disconnect all** to stop both. A profile limited to specific addresses stays limited when used alone. Without a full tunnel, unmatched traffic goes directly over the uplink.
 
-   | Field | Example | Destination |
-   | --- | --- | --- |
-   | Cisco AnyConnect | `*.corp.example`, `10.20.0.0/16`, `10.8.1.4` | Cisco tunnel |
-   | Direct connection | `public.corp.example` | Wi-Fi or Ethernet |
-   | All other internet traffic | No rule needed | Selected OpenVPN server |
+Previously embedded OpenVPN files appear as separate profiles. The old AnyConnect list becomes that profile’s address list, including its direct exceptions. Connect each profile separately. The app writes the converted profiles on the next explicit profile save.
 
-4. Return to **Connection**. Use **Save profile** to keep the rules, file paths, checksums and selection. Keep the files in place. If a file changes, import it again. The app does not copy the OpenVPN keys or save the separate OpenVPN password.
-5. Enter OpenVPN credentials if requested and click **Connect both**. To switch servers, disconnect, choose another profile in **Routing** and reconnect. Turn **Use Mihomo** off to restore the normal single-VPN flow.
+Mihomo 1.19.35 or newer manages a shared TUN and DNS. Each OpenVPN profile runs in its own unprivileged Mihomo process with an authenticated loopback proxy. OpenConnect uses a scoped interface when Mihomo is available. Without Mihomo, standalone OpenConnect uses its normal network script. AnyConnect with specific addresses uses the native authentication helper for password and 2FA sign-in.
 
 Use a single `remote`, `dev tun`, TCP or UDP, inline `<ca>`, and either inline `<cert>` and `<key>` or `auth-user-pass`. The importer accepts a subset of OpenVPN settings, including embedded TLS keys. It rejects external key files, scripts, plugins and unsupported verification options. Provider routes and DNS settings do not override the rules.
 
-`*.corp.example` includes the domain itself and its subdomains. Use system DNS so Mihomo can associate connections with names. Apps with private DNS can bypass name matching. Cisco names use the gateway's IPv4 DNS servers. Direct names and the OpenVPN server name use Cloudflare DNS over the physical interface. Other names use Cloudflare or Quad9 over OpenVPN. The app checks the selected exit via HTTPS to `1.1.1.1` at startup and every 30 seconds. If the OpenVPN handshake succeeds but the first check fails, the app waits for one more check before ending the attempt.
+Use system DNS for domain rules. Private DNS can bypass name matching. Routed OpenConnect sessions require an IPv4 gateway and Wi-Fi or Ethernet. OpenConnect domain rules also require IPv4 DNS from the gateway. The app checks each OpenVPN exit via HTTPS at startup and every 30 seconds.
 
-This mode requires an IPv4 Cisco gateway and a Wi-Fi or Ethernet uplink. Mihomo rejects captured IPv6 connections. Local network routes and apps that bind their own interfaces can bypass TUN. Reconnect after changing uplinks. **There is no system kill switch.** While Mihomo runs, OpenVPN traffic has no direct fallback. When either client exits, the session ends and macOS can resume ordinary routing.
+Mihomo rejects captured IPv6 connections. Local routes and apps that bind their own interfaces can bypass TUN. Reconnect after changing uplinks. **There is no system kill switch.** If a tunnel exits, its rules are removed. If the shared router stops, both tunnels stop and macOS can resume ordinary routing.
 
 Run `npm run test:routing` for synthetic profiles and simulated process lifecycles. Set `MIHOMO_TEST_BIN` to an absolute binary path to also validate the generated configuration and test routing through three loopback proxies. After `node native/build.js`, this also tests Chameleon over loopback. The tests use no system TUN, DNS changes, VPN credentials or administrator privileges.
 
@@ -163,7 +165,7 @@ sudo pkill -9 openconnect   # all of them
 
 ## Security and your data
 
-Saved profiles, passwords included, are plaintext in `profiles.json` in the app's folder under `~/Library/Application Support/`. Leave the password empty before saving to keep it out of the file. Your macOS password is asked for each time and never written to disk. The app looks up your public IP address from api.ipify.org when it starts and whenever the connection status changes.
+Saved profiles, passwords included, are plaintext in `profiles.json` in the app's folder under `~/Library/Application Support/`. Leave the password empty before saving to keep it out of the file. The app asks for your macOS password when it needs administrator privileges and never writes it to disk. The app looks up your public IP address from api.ipify.org when it starts and whenever the connection status changes.
 
 The app has open security issues, including one that shows your passwords in the Processes tab of the previously published app ([#4](https://github.com/jadedm/openconnect-gui/issues/4)). [SECURITY.md](SECURITY.md) lists them, explains how credentials are handled, and says how to report a new one privately.
 
@@ -173,7 +175,7 @@ The app has open security issues, including one that shows your passwords in the
 - The published build is unsigned, so the first launch needs the step above.
 - Manual 2FA is available for AnyConnect. Browser sign-in, push approval, and [certificate login](https://github.com/jadedm/openconnect-gui/discussions/15) are outside the supported sign-in flows.
 - Reconnect is limited to what OpenConnect does itself: it retries a dropped connection for 60 seconds. After that you reconnect by hand ([idea](https://github.com/jadedm/openconnect-gui/discussions/17)).
-- One active connection profile at a time. Split tunneling adds one selected OpenVPN exit to an AnyConnect profile.
+- Up to two active profiles, with one full tunnel at most.
 - The menu bar icon [cannot connect or disconnect](https://github.com/jadedm/openconnect-gui/discussions/25).
 - Light theme only.
 

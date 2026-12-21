@@ -15,12 +15,17 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/sudo" <<'FAKE'
 #!/bin/bash
-# Stands in for `sudo -S <openconnect> <args...>`.
+# Stands in for `sudo -S -p <prompt> -- <openconnect> <args...>`.
 stty -echo 2>/dev/null
 : > "$FAKE_OUT.argv"
 for a in "$@"; do printf '%s\0' "$a" >> "$FAKE_OUT.argv"; done
 if [ -z "${FAKE_SUDO_CACHED:-}" ]; then
-  printf 'Password:'; IFS= read -r v; printf 'sudo:%s\n' "${v%$'\r'}" >> "$FAKE_OUT.input"
+  printf '%s' "$3"; IFS= read -r v; printf 'sudo:%s\n' "${v%$'\r'}" >> "$FAKE_OUT.input"
+fi
+if [ "${FAKE_SUDO_CACHED:-}" = password-first ]; then
+  printf 'Password:'
+  if IFS= read -r v; then echo sent > "$FAKE_OUT.leak"; fi
+  exit 1
 fi
 printf 'Username:'; IFS= read -r v; printf 'user:%s\n' "${v%$'\r'}" >> "$FAKE_OUT.input"
 printf 'Password:'; IFS= read -r v; printf 'vpn:%s\n' "${v%$'\r'}" >> "$FAKE_OUT.input"
@@ -48,7 +53,11 @@ run_case() {
   local log="$out.log"
 
   PATH="$tmp/bin:$PATH" FAKE_OUT="$out" FAKE_SUDO_CACHED="$cached" \
-    expect "$script" "$oc" "$sudo_pw" "$vpn_user" "$vpn_pw" "$@" > "$log" 2>&1 &
+    expect -N -n "$script" "$oc" test-prompt "$@" > "$log" 2>&1 <<INPUT &
+$sudo_pw
+$vpn_user
+$vpn_pw
+INPUT
   local pid=$!
   # Stop a hung run after 20 seconds. Polls instead of one long sleep, so no
   # stray sleep outlives the case and holds a piped test run open.
@@ -60,7 +69,7 @@ run_case() {
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
 
-  local expected=(-S "$oc" "$@")
+  local expected=(-S -p test-prompt -- "$oc" "$@")
   local got=()
   if [ -f "$out.argv" ]; then
     while IFS= read -r -d '' a; do got+=("$a"); done < "$out.argv"
@@ -78,6 +87,17 @@ run_case() {
     done
   fi
 
+  if [ "$cached" = password-first ]; then
+    if [ -z "$problem" ] && [ ! -e "$out.leak" ] && grep -q 'Unexpected password prompt' "$log"; then
+      passed=$((passed + 1))
+      echo "PASS $name"
+    else
+      failed=$((failed + 1))
+      echo "FAIL $name"
+    fi
+    reset_settings
+    return
+  fi
   local want_input="user:$vpn_user"$'\n'"vpn:$vpn_pw"
   [ -z "$cached" ] && want_input="sudo:$sudo_pw"$'\n'"$want_input"
   if [ -z "$problem" ] && [ "$(cat "$out.input" 2>/dev/null)" != "$want_input" ]; then
@@ -135,6 +155,9 @@ run_case tcl-in-credentials "$oc" --protocol=anyconnect "$server" "${base[@]}"
 
 cached=1
 run_case sudo-already-authenticated "$oc" --protocol=anyconnect "$server" "${base[@]}"
+
+cached=password-first
+run_case gateway-password-first "$oc" --protocol=anyconnect "$server" "${base[@]}"
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

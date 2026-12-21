@@ -1,20 +1,23 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, shell, safeStorage, powerMonitor } = require('electron');
 const { spawn, spawnSync, exec } = require('child_process');
+const { randomUUID } = require('node:crypto');
 const path = require('path');
 const fs = require('fs');
-const { AnyConnectAttempt, validField } = require('./anyconnect');
-const { importProfile, prepareOpenVPN, prepareRouting, supportedMihomo } = require('./routing');
+const { AnyConnectAttempt, TunnelRouter, validField, readNetwork, scanLines, openVPNInterface } = require('./anyconnect');
+const { importProfile, prepareOpenVPN, parseRules, tunnelConfig, networkScript, supportedMihomo } = require('./routing');
 
 let mainWindow;
 let splashWindow;
 let installerWindow;
 let tray;
-let openconnectProcess = null;
-let anyConnectAttempt = null;
-let passwordConnectionStarting = false;
+const tunnels = [];
+let router;
+let routeChanges = Promise.resolve();
 let connectionStatus = 'disconnected';
 const PROFILES_FILE = path.join(app.getPath('userData'), 'profiles.json');
 let systemChecksComplete = false;
+const sessionEndEvents = ['lock-screen', 'suspend', 'user-did-resign-active'];
+let encryptedAdministrator = null;
 
 // Create splash window
 function createSplashWindow() {
@@ -307,11 +310,9 @@ function updateTrayMenu() {
       }
     },
     {
-      label: connectionStatus === 'connected' ? 'Disconnect' : 'Connect',
-      enabled: false,
-      click: () => {
-        // Quick connect with last profile could be implemented here
-      }
+      label: 'Forget administrator password',
+      enabled: !!encryptedAdministrator,
+      click: forgetAdministratorPassword
     },
     { type: 'separator' },
     {
@@ -350,10 +351,10 @@ function getMihomoPath() {
     locations.push(path.join(__dirname, 'dist', output, 'OpenConnect VPN.app', 'Contents', 'Resources', 'mihomo'));
   }
   const executable = locations.find(file => fs.existsSync(file));
-  if (!executable) throw new Error('OpenVPN requires Mihomo. Run brew install mihomo.');
+  if (!executable) throw new Error('OpenVPN and split routing require Mihomo. Run brew install mihomo.');
   const version = spawnSync(executable, ['-v'], { encoding: 'utf8', timeout: 2500 });
   if (version.status !== 0 || !supportedMihomo(version.stdout)) {
-    throw new Error('OpenVPN requires Mihomo 1.19.35 or later. Check your installation.');
+    throw new Error('OpenVPN and split routing require Mihomo 1.19.35 or later. Check your installation.');
   }
   return executable;
 }
@@ -375,338 +376,295 @@ function anyConnectSettings(config) {
   return { server: url.href, username: username.trim(), password, code, authgroup, serverCert, passwordOnly };
 }
 
-function onOpenVPNHealth(healthy) {
-  const status = healthy ? 'connected' : 'reconnecting';
-  if (connectionStatus === status) return;
-  updateStatus(status);
-  sendLog(healthy ? 'OpenVPN is reachable again.' : 'OpenVPN is unavailable. Retrying through the selected profile.', healthy ? 'info' : 'error');
-}
-
 function nativeHelper(name) {
   return app.isPackaged ? path.join(process.resourcesPath, name)
     : path.join(__dirname, 'dist', 'native', process.arch, name);
 }
 
-function startManagedConnection(sender, config) {
-  const standalone = config.protocol === 'openvpn';
-  let settings;
-  try {
-    settings = standalone ? {} : anyConnectSettings(config);
-    if (standalone || config.routing) {
-      const executable = getMihomoPath();
-      const routing = standalone
-        ? prepareOpenVPN({ profile: config.openvpn, username: config.username, password: config.password })
-        : prepareRouting(config.routing);
-      if (routing.chameleon) {
-        routing.chameleon.helper = nativeHelper('chameleon');
-        if (!fs.existsSync(routing.chameleon.helper)) throw new Error('This build does not include the Chameleon helper.');
+function statusSnapshot() {
+  return {
+    status: connectionStatus,
+    tunnels: tunnels.map(({ attempt, name, protocol, status, ip, routing }) => ({
+      id: attempt.id, name, protocol, status, ip, mode: routing?.mode || 'full'
+    }))
+  };
+}
+
+function updateStatus() {
+  connectionStatus = ['connecting', 'reconnecting', 'connected', 'disconnecting']
+    .find(status => tunnels.some(t => t.status === status)) || 'disconnected';
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('status-changed', statusSnapshot());
+  updateTrayMenu();
+}
+
+function reportError(message) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('connection-error', message);
+}
+
+function stopTunnel(tunnel) {
+  if (tunnel.attempt.signal.aborted) return;
+  tunnel.status = 'disconnecting';
+  tunnel.attempt.cancel();
+}
+
+function routerFailed(message) {
+  reportError(message);
+  tunnels.forEach(stopTunnel);
+  updateStatus();
+}
+
+// Process exits and button actions may overlap. Apply complete snapshots in order.
+function refreshRoutes(password) {
+  const change = routeChanges.then(async () => {
+    const active = tunnels.filter(t => t.ready && !t.attempt.signal.aborted);
+    if (!active.length) {
+      await router?.stop();
+      router = null;
+      return;
+    }
+    const [first] = active;
+    if (!first.executable) return;
+    const config = tunnelConfig(active, first.uplink);
+    const gateways = tunnels.filter(t => t.host && !t.attempt.signal.aborted);
+    config.dns['fake-ip-filter'] = gateways.map(t => t.host);
+    for (const t of gateways) {
+      for (const address of t.endpoints || []) {
+        const cidr = address + '/32';
+        if (!config.tun['route-exclude-address'].includes(cidr)) config.tun['route-exclude-address'].push(cidr);
       }
-      settings.routing = { ...routing, executable, onHealth: onOpenVPNHealth, onProgress: sendLog };
+    }
+    if (!router && !password) {
+      password = await administratorPassword(first.attempt);
+      if (!password || first.attempt.signal.aborted) throw new Error('Administrator access is required for routing.');
+    }
+    router ||= new TunnelRouter(routerFailed);
+    await router.apply(config, first.executable, password);
+  });
+  routeChanges = change.catch(() => {});
+  return change;
+}
+
+async function runPasswordTunnel(attempt, config, routed, prompt, connected) {
+  const executable = await getOpenConnectPath();
+  const { path: interpreter } = await checkExpect();
+  if (!interpreter) throw new Error('OpenConnect needs Expect to start a password connection.');
+  let password = await prompt();
+  if (!password || attempt.signal.aborted) return;
+  const marker = 'OCGUI_NETWORK_' + attempt.id;
+  const script = routed ? networkScript.replaceAll('OCGUI_NETWORK', marker) : getVpncScriptPath();
+  const args = [];
+  if (script !== 'vpnc-script') args.push('-s', script);
+  const server = /^https?:\/\//.test(config.server) ? config.server : 'https://' + config.server;
+  args.push('--protocol=' + config.protocol, '--server=' + server);
+  if (config.serverCert) args.push('--servercert', config.serverCert);
+  if (config.authgroup) args.push('--authgroup=' + config.authgroup);
+  args.push('--reconnect-timeout', '60', '--dtls-ciphers', 'DEFAULT', '--verbose');
+  if (routed) args.push('--disable-ipv6');
+  const expect = path.join(app.isPackaged ? process.resourcesPath : __dirname, 'vpn-connect.exp');
+  const fields = [password, config.username.trim(), config.password.trim()];
+  if (fields.some(value => !value || /[\r\n\0]/.test(value))) throw new Error('Invalid sign-in details.');
+  const child = spawn(interpreter, ['-N', '-n', expect, executable, randomUUID(), ...args], {
+    env: { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin:' + process.env.PATH }
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.write(fields.join('\n') + '\n');
+  fields.fill('');
+  password = '';
+  attempt.child = child;
+  attempt.stopTunnel = () => {
+    child.stdin.end();
+    child.kill('SIGINT');
+    setTimeout(() => { if (attempt.child === child) child.kill('SIGKILL'); }, 5000).unref();
+  };
+  await new Promise((resolve, reject) => {
+    let started = false, network, ip, failure;
+    const timer = setTimeout(() => {
+      failure = 'Timed out starting OpenConnect.';
+      attempt.stopTunnel();
+    }, 90000);
+    const onLine = line => {
+      if (attempt.signal.aborted || failure) return;
+      if (line.startsWith(marker + ' ')) network = readNetwork(line);
+      else if (line === marker + '_FAILED') failure = 'Could not configure the VPN network interface.';
+      else if (line.includes('[EXPECT ERROR]')) failure = line;
+      else if (line) sendLog(line);
+      if (failure) return attempt.stopTunnel();
+      const match = /Configured as ([0-9a-f:.]+)/i.exec(line);
+      if (match) ip = match[1];
+      if (!started && (routed ? network && ip : ip || /CONNECTED/.test(line))) {
+        started = true;
+        clearTimeout(timer);
+        connected({ network, ip: network?.ip || ip });
+      }
+    };
+    child.stdout.on('data', scanLines(onLine));
+    child.stderr.on('data', scanLines(onLine));
+    child.once('error', () => { failure = 'Could not launch expect.'; });
+    child.once('close', code => {
+      clearTimeout(timer);
+      attempt.child = attempt.stopTunnel = null;
+      if (attempt.signal.aborted) resolve();
+      else reject(new Error(failure || (started ? 'VPN disconnected.' : 'OpenConnect exited before connecting (exit ' + code + ').')));
+    });
+  });
+}
+
+async function runConnection(sender, tunnel, config, settings) {
+  const { attempt, executable, protocol } = tunnel;
+  const cancel = () => stopTunnel(tunnel);
+  sender.once('destroyed', cancel);
+  let administrator;
+  const prompt = async () => {
+    if (protocol === 'openvpn' && router) return true;
+    const password = await administratorPassword(attempt);
+    if (!router && executable && !encryptedAdministrator) administrator = password;
+    return password;
+  };
+  const connected = async details => {
+    Object.assign(tunnel, details, { ready: true });
+    try {
+      const applied = refreshRoutes(administrator);
+      administrator = null;
+      await applied;
+      if (attempt.signal.aborted || !tunnel.ready) return;
+      tunnel.status = 'connected';
+      attempt.administratorPending = false;
+      updateStatus();
+      sendLog('VPN tunnel connected.');
+    } catch (error) {
+      reportError(error.message);
+      cancel();
+    }
+  };
+  try {
+    if (tunnel.host && router) {
+      // Resolve the real gateway outside the fake-IP pool before OpenConnect starts.
+      await refreshRoutes();
+      if (attempt.signal.aborted) return;
+      const addresses = await require('node:dns').promises.lookup(tunnel.host, { family: 4, all: true });
+      tunnel.endpoints = addresses.map(item => item.address);
+      if (tunnel.endpoints.some(ip => /^198\.1[89]\./.test(ip))) throw new Error('Could not resolve the VPN gateway. Try its IPv4 address.');
+      await refreshRoutes();
+    }
+    if (attempt.signal.aborted) return;
+    if (protocol === 'openvpn') {
+      settings.onHealth = (healthy, ip) => {
+        if (attempt.signal.aborted || tunnel.status === 'connecting') return;
+        const status = healthy ? 'connected' : 'reconnecting';
+        if (tunnel.status === status && tunnel.ip === ip) return;
+        tunnel.status = status;
+        tunnel.ip = ip;
+        sendLog(healthy ? 'OpenVPN is reachable again.' : 'OpenVPN is unavailable. Retrying.', healthy ? 'info' : 'error');
+        updateStatus();
+      };
+      await attempt.runOpenVPN(settings, prompt, connected);
+    } else if (settings) {
+      const binary = await getOpenConnectPath();
+      settings.executables = [...new Set([...openConnectLocations(true).filter(file => fs.existsSync(file)), binary])];
+      await attempt.run(nativeHelper('anyconnect-auth'), settings, prompt, getVpncScriptPath(), connected);
+    } else {
+      await runPasswordTunnel(attempt, config, executable, prompt, connected);
     }
   } catch (error) {
-    return { success: false, error: error.message };
-  }
-  const attempt = new AnyConnectAttempt(payload => {
-    if (!sender.isDestroyed() && anyConnectAttempt === attempt) sender.send('vpn-authentication', payload);
-  });
-  const cancel = () => attempt.cancel();
-  anyConnectAttempt = attempt;
-  sender.once('destroyed', cancel);
-  updateStatus('connecting');
-  void (async () => {
+    if (!attempt.signal.aborted) reportError(error.message);
+  } finally {
+    administrator = null;
+    if (attempt.administratorPending) forgetAdministratorPassword();
+    settings?.chameleon?.key.fill(0);
+    sender.removeListener('destroyed', cancel);
+    tunnel.status = 'disconnecting';
+    tunnel.ready = false;
+    tunnel.host = null;
+    updateStatus();
     try {
-      if (standalone) {
-        await attempt.runOpenVPN(settings.routing, promptForSudoPassword, () => {
-          updateStatus('connected');
-          sendLog('OpenVPN connected through Mihomo.');
-        });
-        return;
-      }
-      const helper = nativeHelper('anyconnect-auth');
-      const executable = await getOpenConnectPath();
-      if (!attempt.signal.aborted) {
-        settings.executables = [...new Set([...openConnectLocations(true).filter(file => fs.existsSync(file)), executable])];
-        await attempt.run(helper, settings, promptForSudoPassword, getVpncScriptPath(), () => {
-          updateStatus('connected');
-          sendLog(settings.routing ? 'Split tunneling active. Cisco and OpenVPN are connected.' : 'Connection established successfully!', 'info');
-        });
-      }
+      await refreshRoutes();
     } catch (error) {
-      if (!attempt.signal.aborted && !sender.isDestroyed()) {
-        sender.send('connection-error', error.message);
-      }
-    } finally {
-      settings.code = '';
-      settings.password = '';
-      settings.routing?.chameleon?.key.fill(0);
-      sender.removeListener('destroyed', cancel);
-      anyConnectAttempt = null;
-      updateStatus('disconnected');
+      routerFailed(error.message);
     }
-  })();
-  return { success: true };
+    tunnels.splice(tunnels.indexOf(tunnel), 1);
+    updateStatus();
+  }
 }
 
 ipcMain.handle('respond-vpn-authentication', (event, response) => {
-  if (event.sender !== mainWindow?.webContents || !anyConnectAttempt || !response) {
+  const tunnel = tunnels.find(t => t.attempt.id === response?.attemptId);
+  if (event.sender !== mainWindow?.webContents || !tunnel) {
     return { success: false, error: 'This authentication request has ended.' };
   }
-  return anyConnectAttempt.respond(response);
+  return tunnel.attempt.respond(response);
 });
 
-// Handle VPN connection
-ipcMain.handle('connect-vpn', async (event, config) => {
+ipcMain.handle('connect-vpn', (event, config) => {
   if (event.sender !== mainWindow?.webContents || !config) return { success: false, error: 'Request denied.' };
-  if (openconnectProcess || anyConnectAttempt || passwordConnectionStarting) {
-    return { success: false, error: 'Already connected or connecting' };
-  }
-  if (config.protocol === 'openvpn') return startManagedConnection(event.sender, config);
-  if (config.authenticationMethod === '2fa' || config.routing) {
-    if ((config.protocol || 'anyconnect') !== 'anyconnect') {
-      return { success: false, error: 'Split tunneling and manual 2FA require Cisco AnyConnect.' };
-    }
-    return startManagedConnection(event.sender, config);
-  }
-
-  passwordConnectionStarting = true;
   try {
-    updateStatus('connecting');
-
-    // Get OpenConnect binary path
-    const openconnectPath = await getOpenConnectPath();
-
-    // Get vpnc-script path (optional)
-    const vpncScriptPath = getVpncScriptPath();
-
-    // Build openconnect command arguments
-    const args = [];
-
-    // Only add vpnc-script if found (to match working manual command)
-    if (vpncScriptPath && vpncScriptPath !== 'vpnc-script') {
-      args.push('-s', vpncScriptPath);
+    const [first] = tunnels;
+    if (config.split ? tunnels.length !== 1 || first.status !== 'connected' : tunnels.length) {
+      throw new Error('The active connection changed. Check the tunnels and try again.');
     }
-
-    // Don't add --user flag - let server prompt for it interactively
-    // (Server ignores --user and prompts anyway)
-
-    // Add protocol (default is anyconnect)
     const protocol = config.protocol || 'anyconnect';
-    args.push(`--protocol=${protocol}`);
-
-    // Add server (keep https:// if present, add it if not)
-    let serverUrl = config.server;
-    if (!serverUrl.startsWith('http://') && !serverUrl.startsWith('https://')) {
-      serverUrl = `https://${serverUrl}`;
+    const name = config.name || config.server;
+    if (!validField(name) || !validField(config.server) || !['anyconnect', 'nc', 'gp', 'pulse', 'f5', 'fortinet', 'array', 'openvpn'].includes(protocol)) {
+      throw new Error('Invalid VPN profile.');
     }
-    args.push(`--server=${serverUrl}`);
-
-    // Add server certificate pinning if specified
-    if (config.serverCert) {
-      args.push('--servercert', config.serverCert);
+    if (first?.name === name) throw new Error('This profile is already connected.');
+    const target = first?.target === 'VPN1' ? 'VPN2' : 'VPN1';
+    const routing = config.routing;
+    parseRules([...tunnels, { routing, target }]);
+    let executable = first?.executable;
+    if (!first) {
+      try { executable = getMihomoPath(); }
+      catch (error) {
+        if (protocol === 'openvpn' || routing?.mode === 'selected') throw error;
+      }
+    } else if (!executable) throw new Error('Split Connect requires Mihomo 1.19.35 or later. Install it and reconnect.');
+    const uplink = first?.uplink || (executable && openVPNInterface({ server: config.openvpn?.server }));
+    if (executable && !uplink) throw new Error('Could not find the network interface.');
+    let settings, host;
+    if (protocol === 'openvpn') {
+      settings = { ...prepareOpenVPN({ profile: config.openvpn, username: config.username, password: config.password }),
+        uplink, executable, onProgress: sendLog };
+      if (settings.chameleon) {
+        settings.chameleon.helper = nativeHelper('chameleon');
+        if (!fs.existsSync(settings.chameleon.helper)) throw new Error('This build does not include the Chameleon helper.');
+      }
+    } else {
+      if (executable) host = new URL(config.server.includes('://') ? config.server : 'https://' + config.server).hostname;
+      if (config.authenticationMethod === '2fa' || (protocol === 'anyconnect' && routing?.mode === 'selected')) {
+        if (protocol !== 'anyconnect') throw new Error('Manual 2FA requires Cisco AnyConnect.');
+        settings = { ...anyConnectSettings(config), routing: Boolean(executable) };
+      }
     }
-
-    if (config.authgroup) {
-      args.push(`--authgroup=${config.authgroup}`);
-    }
-
-    // Add stability and reconnection options
-    args.push('--reconnect-timeout', '60'); // Try to reconnect for 60 seconds
-    args.push('--dtls-ciphers', 'DEFAULT'); // Use default DTLS ciphers
-    args.push('--verbose'); // More detailed logging
-
-    // Log the command being executed (without password)
-    sendLog(`Executing: sudo openconnect ${args.join(' ')}`, 'info');
-
-    // Request sudo password from user
-    sendLog('[DEBUG] Prompting for sudo password...', 'info');
-    const sudoPassword = await promptForSudoPassword();
-    if (!sudoPassword) {
-      sendLog('[ERROR] No sudo password provided by user', 'error');
-      updateStatus('disconnected');
-      return { success: false, error: 'Sudo password required' };
-    }
-    sendLog('[DEBUG] Sudo password received (length: ' + sudoPassword.length + ')', 'info');
-
-    // Use expect script for proper PTY handling
-    // In production, it's in extraResources; in dev, it's in project root
-    const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-    const expectScriptPath = isDev
-      ? path.join(__dirname, 'vpn-connect.exp')
-      : path.join(process.resourcesPath, 'vpn-connect.exp');
-
-    const expectArgs = [
-      expectScriptPath,
-      openconnectPath,
-      sudoPassword,
-      config.username.trim(),
-      config.password.trim(),
-      ...args
-    ];
-
-    sendLog('[DEBUG] Using expect script for interactive authentication', 'info');
-    sendLog(`[DEBUG] Expect script path: ${expectScriptPath}`, 'info');
-
-    const sudoProcess = spawn('expect', expectArgs, {
-      stdio: ['pipe', 'pipe', 'pipe']
+    const sender = event.sender;
+    const attempt = new AnyConnectAttempt(payload => {
+      if (!sender.isDestroyed()) sender.send('vpn-authentication', payload);
     });
-
-    openconnectProcess = sudoProcess;
-
-    // Track connection status
-    let connected = false;
-    let authError = false;
-
-    // Handle stdout
-    sudoProcess.stdout.on('data', (data) => {
-      const output = data.toString();
-      sendLog(output);
-
-      if ((output.includes('CONNECTED') || output.includes('Established') || output.includes('Configured as')) && !connected) {
-        connected = true;
-        updateStatus('connected');
-        sendLog('Connection established successfully!', 'info');
-      }
-    });
-
-    // Handle stderr - this is where OpenConnect output appears
-    sudoProcess.stderr.on('data', (data) => {
-      const output = data.toString();
-      sendLog(output);
-
-      // Check for sudo password errors
-      if (output.includes('[EXPECT ERROR] Incorrect sudo password')) {
-        authError = true;
-        sendLog('[ERROR] Sudo password authentication failed!', 'error');
-      }
-
-      // Check for VPN authentication errors
-      if (output.includes('[EXPECT ERROR] VPN authentication failed')) {
-        authError = true;
-        sendLog('[ERROR] VPN credentials are incorrect!', 'error');
-      }
-
-      // Check for timeout errors
-      if (output.includes('[EXPECT ERROR] Timeout')) {
-        authError = true;
-        sendLog('[ERROR] Connection timeout occurred', 'error');
-      }
-
-      if ((output.includes('CONNECTED') || output.includes('Established') || output.includes('Configured as')) && !connected) {
-        connected = true;
-        updateStatus('connected');
-        sendLog('Connection established successfully!', 'info');
-      }
-
-      // Ignore vpnc-script errors (connection still works)
-      if (output.includes('is not a recognized network service') || output.includes('Error: The parameters were not valid')) {
-        sendLog('Note: Route configuration had errors but VPN tunnel is established', 'info');
-      }
-    });
-
-    // Handle process exit
-    sudoProcess.on('close', (code) => {
-      if (openconnectProcess !== sudoProcess) return;
-      const exitTime = new Date().toLocaleTimeString();
-      sendLog(`[DEBUG] OpenConnect process exited with code ${code} at ${exitTime}`);
-
-      openconnectProcess = null;
-      updateStatus('disconnected');
-      if (sudoProcess.killed) return;
-
-      if (code !== 0 && code !== null) {
-        let errorMessage = `Connection closed with exit code ${code}`;
-
-        // Provide specific error messages based on context
-        if (authError) {
-          if (code === 1) {
-            errorMessage = 'Authentication failed. Please check your credentials.';
-          }
-        } else if (code === 1) {
-          errorMessage = 'Connection failed. This may be due to incorrect sudo password or network issues.';
-        }
-
-        sendLog(`[ERROR] ${errorMessage}`, 'error');
-
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('connection-error', errorMessage);
-        }
-      } else if (code === 0 && connected) {
-        // Clean exit while connected - this is unexpected
-        sendLog(`[WARNING] VPN disconnected cleanly. This may be due to:`, 'error');
-        sendLog(`  - Network interruption or timeout`, 'error');
-        sendLog(`  - Server-side disconnect (idle timeout, policy, etc.)`, 'error');
-        sendLog(`  - MTU/DTLS issues`, 'error');
-
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('connection-error', 'VPN disconnected. Check logs for details.');
-        }
-      }
-    });
-
-    sudoProcess.on('error', (error) => {
-      if (openconnectProcess !== sudoProcess) return;
-      sendLog(`Error: ${error.message}`, 'error');
-      openconnectProcess = null;
-      updateStatus('disconnected');
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('connection-error', error.message);
-      }
-    });
-
+    const tunnel = { attempt, name, protocol, target, routing, executable, uplink, host, status: 'connecting' };
+    tunnels.push(tunnel);
+    updateStatus();
+    void runConnection(event.sender, tunnel, settings ? null : { ...config, protocol }, settings);
     return { success: true };
   } catch (error) {
-    updateStatus('disconnected');
     return { success: false, error: error.message };
-  } finally {
-    passwordConnectionStarting = false;
   }
 });
 
-// Handle VPN disconnection
-ipcMain.handle('disconnect-vpn', async () => {
-  return disconnectVPN();
+ipcMain.handle('disconnect-vpn', (event, id) => {
+  if (event.sender !== mainWindow?.webContents) return { success: false, error: 'Request denied.' };
+  const selected = id == null ? tunnels : tunnels.filter(t => t.attempt.id === id);
+  if (!selected.length) return { success: false, error: 'The tunnel is no longer active.' };
+  selected.forEach(stopTunnel);
+  updateStatus();
+  return { success: true };
 });
 
-function disconnectVPN() {
-  if (anyConnectAttempt) {
-    anyConnectAttempt.cancel();
-    return { success: true };
-  }
-  if (openconnectProcess) {
-    sendLog('Disconnecting...');
-
-    // Close stdin to signal clean shutdown
-    try {
-      openconnectProcess.stdin.end();
-    } catch (e) {
-      // Ignore errors if stdin already closed
-    }
-
-    // Send SIGINT for graceful shutdown
-    openconnectProcess.kill('SIGINT');
-
-    // Give it 5 seconds to shut down gracefully, then force kill
-    const processToStop = openconnectProcess;
-    setTimeout(() => {
-      if (openconnectProcess === processToStop) {
-        sendLog('Force killing OpenConnect process...');
-        openconnectProcess.kill('SIGKILL');
-      }
-    }, 5000);
-
-    return { success: true };
-  }
-  return { success: false, error: 'Not connected' };
-}
-
-// Get connection status
-ipcMain.handle('get-status', async () => {
-  return connectionStatus;
-});
+ipcMain.handle('get-status', statusSnapshot);
 
 // Save profiles
 ipcMain.handle('save-profiles', async (event, profiles) => {
   try {
+    for (const profile of profiles) {
+      if (profile.routing?.mode) parseRules([{ routing: profile.routing, target: 'VPN1' }]);
+    }
     fs.writeFileSync(PROFILES_FILE, JSON.stringify(profiles, null, 2));
     return { success: true };
   } catch (error) {
@@ -1128,84 +1086,78 @@ ipcMain.on('open-installer', event => {
 });
 
 // Helper functions
-function updateStatus(status) {
-  connectionStatus = status;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('status-changed', status);
-  }
-  updateTrayMenu();
-}
-
 function sendLog(message, type = 'info') {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('log-message', { message, type, timestamp: new Date().toISOString() });
   }
 }
 
-async function promptForSudoPassword(signal) {
-  if (signal?.aborted) return null;
-  return new Promise((resolve) => {
-    // Create a simple dialog to get sudo password
-    sendLog('[DEBUG] Creating sudo password prompt window...', 'info');
+function forgetAdministratorPassword() {
+  if (!encryptedAdministrator) return;
+  encryptedAdministrator.fill(0);
+  encryptedAdministrator = null;
+  updateTrayMenu();
+}
 
+async function administratorPassword(attempt) {
+  const { signal } = attempt;
+  if (signal.aborted) return null;
+  attempt.administratorPending = true;
+  if (encryptedAdministrator) {
+    try {
+      return safeStorage.decryptString(encryptedAdministrator);
+    } catch {
+      forgetAdministratorPassword();
+    }
+  }
+  return new Promise(resolve => {
     const promptWindow = new BrowserWindow({
-      width: 520,
-      height: 400,
-      parent: mainWindow,
-      modal: true,
-      show: false,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
+      width: 520, height: 490, parent: mainWindow, modal: true, show: false,
+      resizable: false, minimizable: false, maximizable: false,
       webPreferences: {
-        nodeIntegration: true,
-        contextIsolation: false
+        preload: path.join(__dirname, 'password-preload.js'),
+        nodeIntegration: false, contextIsolation: true, sandbox: true
       }
     });
-
-    const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-
-    if (isDev) {
-      promptWindow.loadURL('http://localhost:5173/pages/password-prompt.html');
-    } else {
-      promptWindow.loadFile(path.join(__dirname, 'dist', 'pages', 'password-prompt.html'));
-    }
-
     const abort = () => promptWindow.close();
-    const entered = (event, password) => {
-      if (event.sender !== promptWindow.webContents) return;
-      sendLog('[DEBUG] Sudo password entered by user', 'info');
+    for (const event of sessionEndEvents) powerMonitor.once(event, abort);
+    const entered = (event, password, remember) => {
+      if (event.sender !== promptWindow.webContents || signal.aborted) return;
+      if (typeof password !== 'string' || !password || /[\r\n\0]/.test(password)) return abort();
+      if (remember === true) {
+        try {
+          if (!safeStorage.isEncryptionAvailable()) throw new Error();
+          encryptedAdministrator = safeStorage.encryptString(password);
+          updateTrayMenu();
+        } catch {
+          reportError('Could not remember the administrator password. Using it for this connection only.');
+        }
+      }
       resolve(password);
       promptWindow.close();
     };
     ipcMain.on('sudo-password-entered', entered);
-    signal?.addEventListener('abort', abort, { once: true });
-
-    promptWindow.on('closed', () => {
+    signal.addEventListener('abort', abort, { once: true });
+    promptWindow.once('closed', () => {
       ipcMain.removeListener('sudo-password-entered', entered);
-      signal?.removeEventListener('abort', abort);
-      sendLog('[DEBUG] Sudo password prompt window closed', 'info');
-      // If window was closed without entering password, resolve with null
+      signal.removeEventListener('abort', abort);
+      for (const event of sessionEndEvents) powerMonitor.removeListener(event, abort);
       resolve(null);
     });
-
-    promptWindow.once('ready-to-show', () => {
-      sendLog('[DEBUG] Sudo password prompt ready to show', 'info');
-      promptWindow.show();
-    });
-
-    // Fallback: show after a short delay if ready-to-show doesn't fire
-    setTimeout(() => {
-      if (promptWindow && !promptWindow.isDestroyed() && !promptWindow.isVisible()) {
-        sendLog('[DEBUG] Showing sudo password prompt (fallback)', 'info');
-        promptWindow.show();
-      }
-    }, 100);
+    promptWindow.once('ready-to-show', () => promptWindow.show());
+    if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
+      promptWindow.loadURL('http://localhost:5173/pages/password-prompt.html');
+    } else {
+      promptWindow.loadFile(path.join(__dirname, 'dist', 'pages', 'password-prompt.html'));
+    }
   });
 }
 
 // App lifecycle
 app.whenReady().then(() => {
+  for (const event of sessionEndEvents) {
+    powerMonitor.on(event, forgetAdministratorPassword);
+  }
   createSplashWindow();
 
   app.on('activate', () => {
@@ -1223,8 +1175,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   app.isQuitting = true;
-  anyConnectAttempt?.cancel();
-  if (openconnectProcess) {
-    openconnectProcess.kill('SIGTERM');
-  }
+  forgetAdministratorPassword();
+  tunnels.forEach(stopTunnel);
+  router?.stop();
 });
